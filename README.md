@@ -45,6 +45,11 @@ agent ──ssh──▶ sshdesk bridge ──local pipe──▶ sshdesk host  
 
 Screenshots exist (`sshdesk shot`, optionally cropped to an element) but are for verification, not the main loop.
 
+## Related work
+
+- **In-app drivers** such as GPUI Kit's `driver` feature let an agent click by label and take screenshots inside one GPUI app. sshdesk does not replace them: the plan is to talk to such a driver through the host (`app` methods), so one connection covers in-app commands, OS accessibility for every other window, and process/GPU numbers.
+- **Screenshot-based computer use** works with anything visible but is slow and imprecise; sshdesk keeps screenshots for verification only.
+
 ## Design rules
 
 - Text first: compact trees with stable ids; JSON with `--json`.
