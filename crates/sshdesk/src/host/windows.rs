@@ -272,6 +272,12 @@ impl Platform for Win {
                 };
                 let hwnd = win.get_native_window_handle().map_err(|e| anyhow!("{e}"))?;
                 let (w, h) = capture::window_png(hwnd.into(), crop, &path)?;
+                if p.get("inline").and_then(Value::as_bool).unwrap_or(false) {
+                    let bytes = std::fs::read(&path)?;
+                    let _ = std::fs::remove_file(&path);
+                    use base64::Engine;
+                    return Ok(json!({ "png_base64": base64::engine::general_purpose::STANDARD.encode(bytes), "width": w, "height": h }));
+                }
                 Ok(json!({ "path": path, "width": w, "height": h }))
             }
             "launch" => {

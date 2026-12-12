@@ -1,6 +1,7 @@
 //! sshdesk: let an AI agent drive and measure desktop apps over SSH, with text instead of screenshots.
 
 mod host;
+mod mcp;
 mod pipe;
 mod proto;
 
@@ -27,6 +28,15 @@ enum Cmd {
     Install,
     /// Connect stdin/stdout to the host (what an agent runs through `ssh <machine> sshdesk bridge`)
     Bridge,
+    /// Model Context Protocol server on stdio (for AI agents); with --ssh, drives that machine
+    Mcp {
+        /// SSH destination whose desktop to drive (default: this machine)
+        #[arg(long)]
+        ssh: Option<String>,
+        /// sshdesk command on the remote machine
+        #[arg(long, default_value = "sshdesk")]
+        remote_bin: String,
+    },
     /// List top-level windows
     Windows,
     /// Accessibility tree of a window
@@ -116,6 +126,7 @@ fn main() -> Result<()> {
         Cmd::Host => return host::run(),
         Cmd::Install => return install(),
         Cmd::Bridge => return bridge(),
+        Cmd::Mcp { ssh, remote_bin } => return mcp::run(ssh, remote_bin),
         Cmd::Windows => ("windows", json!({})),
         Cmd::Tree { window, pid, depth, max, all } => ("tree", json!({ "window": window, "pid": pid, "depth": depth, "max": max, "all": all })),
         Cmd::Wait { text, window, pid, timeout_ms } => ("wait", json!({ "text": text, "window": window, "pid": pid, "timeout_ms": timeout_ms })),
