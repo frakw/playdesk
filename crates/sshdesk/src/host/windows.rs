@@ -1,0 +1,309 @@
+//! Windows host: UI Automation for the tree and semantic actions, SendInput as a fallback,
+//! PrintWindow for captures, PDH / DXGI for process and GPU numbers.
+
+use super::Platform;
+use crate::proto::Node;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use uiautomation::UIAutomation;
+use uiautomation::UIElement;
+use uiautomation::UITreeWalker;
+use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UIScrollItemPattern, UISelectionItemPattern, UITogglePattern, UIValuePattern};
+
+mod capture;
+mod input;
+mod perf;
+
+pub struct Win {
+    uia: UIAutomation,
+    walker: UITreeWalker,
+    /// Elements from the last `tree` / `windows` call, by id
+    cache: HashMap<u32, UIElement>,
+}
+
+impl Win {
+    pub fn new() -> Result<Self> {
+        let uia = UIAutomation::new().map_err(|e| anyhow!("UI Automation: {e}"))?;
+        let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
+        Ok(Win { uia, walker, cache: HashMap::new() })
+    }
+
+    fn el(&self, params: &Value) -> Result<&UIElement> {
+        let id = params.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+        self.cache.get(&id).with_context(|| format!("no element {id} (run `tree` again; ids last until the next tree)"))
+    }
+
+    fn top_windows(&self) -> Result<Vec<UIElement>> {
+        let root = self.uia.get_root_element().map_err(|e| anyhow!("{e}"))?;
+        let mut out = Vec::new();
+        let mut cur = self.walker.get_first_child(&root).ok();
+        while let Some(w) = cur {
+            cur = self.walker.get_next_sibling(&w).ok();
+            out.push(w);
+        }
+        Ok(out)
+    }
+
+    fn find_window(&self, params: &Value) -> Result<UIElement> {
+        let title = params.get("window").and_then(Value::as_str).map(str::to_lowercase);
+        let pid = params.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+        if title.is_none() && pid.is_none() {
+            bail!("give a window title (part of it) or a pid");
+        }
+        for w in self.top_windows()? {
+            let name = w.get_name().unwrap_or_default().to_lowercase();
+            let wpid = w.get_process_id().ok();
+            if title.as_ref().is_none_or(|t| name.contains(t)) && pid.is_none_or(|p| wpid == Some(p)) {
+                return Ok(w);
+            }
+        }
+        bail!("no matching window (try `sshdesk windows`)")
+    }
+
+    fn node(&self, e: &UIElement, id: u32, depth: u16) -> Node {
+        let r = e.get_bounding_rectangle().ok();
+        let rect = r.map(|r| [r.get_left(), r.get_top(), r.get_width(), r.get_height()]).unwrap_or_default();
+        let mut states = Vec::new();
+        if e.is_enabled().map(|b| !b).unwrap_or(false) {
+            states.push("disabled".into());
+        }
+        if e.has_keyboard_focus().unwrap_or(false) {
+            states.push("focused".into());
+        }
+        if e.is_offscreen().unwrap_or(false) {
+            states.push("offscreen".into());
+        }
+        let mut actions = Vec::new();
+        let mut value = None;
+        if e.get_pattern::<UIInvokePattern>().is_ok() {
+            actions.push("invoke".into());
+        }
+        if let Ok(p) = e.get_pattern::<UIValuePattern>() {
+            actions.push("set_value".into());
+            value = p.get_value().ok();
+            if p.is_readonly().unwrap_or(false) {
+                states.push("readonly".into());
+            }
+        }
+        if let Ok(p) = e.get_pattern::<UITogglePattern>() {
+            actions.push("toggle".into());
+            if let Ok(s) = p.get_toggle_state() {
+                states.push(format!("{s:?}").to_lowercase());
+            }
+        }
+        if e.get_pattern::<UIExpandCollapsePattern>().is_ok() {
+            actions.push("expand".into());
+        }
+        if let Ok(p) = e.get_pattern::<UISelectionItemPattern>() {
+            actions.push("select".into());
+            if p.is_selected().unwrap_or(false) {
+                states.push("selected".into());
+            }
+        }
+        if e.get_pattern::<UIScrollItemPattern>().is_ok() {
+            actions.push("scroll_into_view".into());
+        }
+        let role = e
+            .get_control_type()
+            .map(|t| format!("{t:?}").to_lowercase())
+            .unwrap_or_else(|_| "unknown".into());
+        Node {
+            id,
+            depth,
+            role,
+            name: e.get_name().unwrap_or_default(),
+            value,
+            automation_id: e.get_automation_id().unwrap_or_default(),
+            rect,
+            states,
+            actions,
+            pid: if depth == 0 { e.get_process_id().ok() } else { None },
+        }
+    }
+
+    fn tree(&mut self, params: &Value) -> Result<Value> {
+        let win = self.find_window(params)?;
+        let max_depth = params.get("depth").and_then(Value::as_u64).unwrap_or(14) as u16;
+        let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
+        let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
+        self.cache.clear();
+        let mut nodes = Vec::new();
+        let mut stack = vec![(win, 0u16)];
+        let mut truncated = false;
+        while let Some((e, depth)) = stack.pop() {
+            if nodes.len() >= max_nodes {
+                truncated = true;
+                break;
+            }
+            if !all && depth > 0 && e.is_offscreen().unwrap_or(false) {
+                continue;
+            }
+            let id = nodes.len() as u32 + 1;
+            nodes.push(self.node(&e, id, depth));
+            if depth < max_depth {
+                let mut kids = Vec::new();
+                let mut cur = self.walker.get_first_child(&e).ok();
+                while let Some(k) = cur {
+                    cur = self.walker.get_next_sibling(&k).ok();
+                    kids.push(k);
+                }
+                for k in kids.into_iter().rev() {
+                    stack.push((k, depth + 1));
+                }
+            }
+            self.cache.insert(id, e);
+        }
+        Ok(json!({ "nodes": nodes, "truncated": truncated }))
+    }
+
+    fn windows(&mut self) -> Result<Value> {
+        self.cache.clear();
+        let mut out = Vec::new();
+        for (i, w) in self.top_windows()?.into_iter().enumerate() {
+            let id = i as u32 + 1;
+            let mut n = self.node(&w, id, 0);
+            n.actions.clear();
+            out.push(n);
+            self.cache.insert(id, w);
+        }
+        Ok(json!({ "nodes": out }))
+    }
+
+    fn wait(&mut self, params: &Value) -> Result<Value> {
+        let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
+        let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
+        let start = Instant::now();
+        loop {
+            if let Ok(t) = self.tree(params) {
+                let hit = t["nodes"].as_array().into_iter().flatten().find(|n| {
+                    n["name"].as_str().is_some_and(|s| s.to_lowercase().contains(&text))
+                        || n["value"].as_str().is_some_and(|s| s.to_lowercase().contains(&text))
+                });
+                if let Some(n) = hit {
+                    return Ok(json!({ "found": n, "ms": start.elapsed().as_millis() as u64 }));
+                }
+            }
+            if start.elapsed() >= timeout {
+                bail!("`{text}` did not appear within {} ms", timeout.as_millis());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn center(e: &UIElement) -> Result<(i32, i32)> {
+    let r = e.get_bounding_rectangle().map_err(|e| anyhow!("{e}"))?;
+    Ok((r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2))
+}
+
+impl Platform for Win {
+    fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
+        let done = |what: &str| Ok(json!({ "ok": what }));
+        match method {
+            "windows" => self.windows(),
+            "tree" => self.tree(p),
+            "wait" => self.wait(p),
+            "invoke" => {
+                self.el(p)?.get_pattern::<UIInvokePattern>().map_err(|_| anyhow!("element has no invoke action; try `click`"))?.invoke().map_err(|e| anyhow!("{e}"))?;
+                done("invoked")
+            }
+            "set_value" => {
+                let v = p.get("value").and_then(Value::as_str).context("missing value")?;
+                self.el(p)?.get_pattern::<UIValuePattern>().map_err(|_| anyhow!("element has no value"))?.set_value(v).map_err(|e| anyhow!("{e}"))?;
+                done("value set")
+            }
+            "toggle" => {
+                self.el(p)?.get_pattern::<UITogglePattern>().map_err(|_| anyhow!("element is not toggleable"))?.toggle().map_err(|e| anyhow!("{e}"))?;
+                done("toggled")
+            }
+            "expand" => {
+                let pat = self.el(p)?.get_pattern::<UIExpandCollapsePattern>().map_err(|_| anyhow!("element cannot expand"))?;
+                if p.get("collapse").and_then(Value::as_bool).unwrap_or(false) {
+                    pat.collapse().map_err(|e| anyhow!("{e}"))?;
+                } else {
+                    pat.expand().map_err(|e| anyhow!("{e}"))?;
+                }
+                done("done")
+            }
+            "select" => {
+                self.el(p)?.get_pattern::<UISelectionItemPattern>().map_err(|_| anyhow!("element is not selectable"))?.select().map_err(|e| anyhow!("{e}"))?;
+                done("selected")
+            }
+            "scroll_into_view" => {
+                self.el(p)?.get_pattern::<UIScrollItemPattern>().map_err(|_| anyhow!("element cannot scroll into view"))?.scroll_into_view().map_err(|e| anyhow!("{e}"))?;
+                done("scrolled")
+            }
+            "focus" => {
+                self.el(p)?.set_focus().map_err(|e| anyhow!("{e}"))?;
+                done("focused")
+            }
+            "click" => {
+                let (x, y) = match (p.get("x").and_then(Value::as_i64), p.get("y").and_then(Value::as_i64)) {
+                    (Some(x), Some(y)) => (x as i32, y as i32),
+                    _ => center(self.el(p)?)?,
+                };
+                let ms = input::click(x, y, p.get("button").and_then(Value::as_str).unwrap_or("left"))?;
+                Ok(json!({ "ok": "clicked", "x": x, "y": y, "inject_ms": ms }))
+            }
+            "type" => {
+                let t = p.get("text").and_then(Value::as_str).context("missing text")?;
+                if p.get("id").is_some() {
+                    self.el(p)?.set_focus().map_err(|e| anyhow!("{e}"))?;
+                }
+                input::type_text(t)?;
+                done("typed")
+            }
+            "key" => {
+                input::key_combo(p.get("keys").and_then(Value::as_str).context("missing keys")?)?;
+                done("sent")
+            }
+            "shot" => {
+                let path = p.get("path").and_then(Value::as_str).map(String::from).unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("sshdesk-{}.png", std::process::id())).to_string_lossy().into_owned()
+                });
+                let (win, crop) = if p.get("id").is_some() {
+                    let e = self.el(p)?;
+                    let r = e.get_bounding_rectangle().map_err(|e| anyhow!("{e}"))?;
+                    (self.window_of(e)?, Some([r.get_left(), r.get_top(), r.get_width(), r.get_height()]))
+                } else {
+                    (self.find_window(p)?, None)
+                };
+                let hwnd = win.get_native_window_handle().map_err(|e| anyhow!("{e}"))?;
+                let (w, h) = capture::window_png(hwnd.into(), crop, &path)?;
+                Ok(json!({ "path": path, "width": w, "height": h }))
+            }
+            "launch" => {
+                let cmd = p.get("cmd").and_then(Value::as_str).context("missing cmd")?;
+                let args: Vec<String> = p.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                let t = Instant::now();
+                let child = std::process::Command::new(cmd).args(&args).spawn().with_context(|| format!("start {cmd}"))?;
+                Ok(json!({ "pid": child.id(), "spawn_ms": t.elapsed().as_millis() as u64 }))
+            }
+            "kill" => {
+                let pid = p.get("pid").and_then(Value::as_u64).context("missing pid")?;
+                let st = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output()?;
+                Ok(json!({ "ok": st.status.success() }))
+            }
+            "proc" => perf::process(p.get("pid").and_then(Value::as_u64).context("missing pid")? as u32, p.get("sample_ms").and_then(Value::as_u64).unwrap_or(1000)),
+            "gpu" => perf::adapters(),
+            _ => bail!("unknown method `{method}`"),
+        }
+    }
+}
+
+impl Win {
+    /// The top-level window an element belongs to
+    fn window_of(&self, e: &UIElement) -> Result<UIElement> {
+        let root = self.uia.get_root_element().map_err(|e| anyhow!("{e}"))?;
+        let mut cur = e.clone();
+        loop {
+            let parent = self.walker.get_parent(&cur).map_err(|e| anyhow!("{e}"))?;
+            if self.uia.compare_elements(&parent, &root).unwrap_or(false) {
+                return Ok(cur);
+            }
+            cur = parent;
+        }
+    }
+}
