@@ -38,6 +38,11 @@ fn platform() -> Result<Box<dyn Platform>> {
 }
 
 pub fn run() -> Result<()> {
+    // Started by the logon task, the host would otherwise keep a console window open on the desktop
+    #[cfg(windows)]
+    unsafe {
+        let _ = ::windows::Win32::System::Console::FreeConsole();
+    }
     let token = pipe::new_token()?;
     let mut plat = platform()?;
     let listener = ListenerOptions::new().name(pipe::pipe_name()?).create_sync()?;

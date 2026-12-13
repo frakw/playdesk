@@ -284,12 +284,19 @@ impl Platform for Win {
                 let cmd = p.get("cmd").and_then(Value::as_str).context("missing cmd")?;
                 let args: Vec<String> = p.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 let t = Instant::now();
-                let child = std::process::Command::new(cmd).args(&args).spawn().with_context(|| format!("start {cmd}"))?;
+                // The host has no console (see host::run), so children cannot inherit stdio
+                let child = std::process::Command::new(cmd)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("start {cmd}"))?;
                 Ok(json!({ "pid": child.id(), "spawn_ms": t.elapsed().as_millis() as u64 }))
             }
             "kill" => {
                 let pid = p.get("pid").and_then(Value::as_u64).context("missing pid")?;
-                let st = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output()?;
+                let st = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(std::process::Stdio::null()).output()?;
                 Ok(json!({ "ok": st.status.success() }))
             }
             "proc" => perf::process(p.get("pid").and_then(Value::as_u64).context("missing pid")? as u32, p.get("sample_ms").and_then(Value::as_u64).unwrap_or(1000)),

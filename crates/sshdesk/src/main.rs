@@ -107,7 +107,12 @@ enum Cmd {
         out: Option<String>,
     },
     /// Start a program in the desktop session
-    Launch { cmd: String, args: Vec<String> },
+    Launch {
+        cmd: String,
+        /// Arguments for the program (may start with `-`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// End a process and its children
     Kill { pid: u32 },
     /// CPU, memory and GPU use of a process and its children
