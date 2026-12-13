@@ -2,6 +2,7 @@
 """sshdesk lab: text-first Android driver prototype (to be folded into sshdesk's Android host).
   ui.py tree                    list on-screen elements (class, text or description, clickable, bounds)
   ui.py tap TEXT [--contains]   tap the element whose text or description matches
+  ui.py tapclass CLASS N        tap the Nth element of a class (from 0)
   ui.py wait TEXT [SECONDS]     wait until the text appears
   ui.py scrolltap TEXT          scroll down until found, then tap
 """
@@ -36,9 +37,12 @@ def find(label, contains):
                 return n
     return None
 
+DY = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--dy=")), 0)
+
 def tap(n):
+    # --dy=N: correct apps that report accessibility bounds with a vertical offset
     x1, y1, x2, y2 = n["rect"]
-    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2 + DY))
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "tree"
 contains = "--contains" in sys.argv
@@ -52,6 +56,12 @@ elif cmd == "tap":
     if not n:
         sys.exit(f"not found: {args[0]}")
     tap(n); print("tapped", repr(n["text"] or n["desc"]), n["rect"])
+elif cmd == "tapclass":
+    # tap the Nth (from 0) element of this class, e.g. tapclass EditText 0
+    ms = [n for n in nodes() if n["cls"] == args[0]]
+    if len(ms) <= int(args[1]):
+        sys.exit(f"no {args[0]} #{args[1]}")
+    tap(ms[int(args[1])]); print("tapped", args[0], args[1])
 elif cmd == "wait":
     end = time.time() + float(args[1] if len(args) > 1 else 15)
     while time.time() < end:
