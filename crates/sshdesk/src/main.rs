@@ -5,7 +5,7 @@ mod mcp;
 mod pipe;
 mod proto;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -233,7 +233,7 @@ fn install() -> Result<()> {
         let st = std::process::Command::new("schtasks")
             .args(["/Create", "/F", "/TN", &task, "/SC", "ONLOGON", "/IT", "/RL", "LIMITED", "/TR", &tr])
             .status()
-            .context("schtasks")?;
+            .map_err(|e| anyhow::anyhow!("schtasks: {e}"))?;
         anyhow::ensure!(st.success(), "creating the scheduled task failed");
         let st = std::process::Command::new("schtasks").args(["/Run", "/TN", &task]).status()?;
         anyhow::ensure!(st.success(), "starting the scheduled task failed (is the user logged on?)");

@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader, Write};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Platform side of the host.
 pub trait Platform {
@@ -31,7 +33,11 @@ fn platform() -> Result<Box<dyn Platform>> {
     {
         Ok(Box::new(windows::Win::new()?))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::Lin::new()?))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(Box::new(Unsupported))
     }

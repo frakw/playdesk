@@ -62,9 +62,21 @@ Screenshots exist (`sshdesk shot`, optionally cropped to an element) but are for
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Accessibility tree / actions | UI Automation (first) | AT-SPI (planned) | AX (later) |
-| Input / capture | SendInput, PrintWindow (first) | planned | later |
+| Accessibility tree / actions | UI Automation | AT-SPI (tree, invoke, set text, focus) | AX (later) |
+| Input / capture | SendInput, PrintWindow | planned (XTest / portals) | later |
 | GPUI probe | yes | yes | yes |
+
+## Lab (early)
+
+`lab/linux` is a headless Linux desktop for tests (Xvfb, D-Bus, AT-SPI, GTK examples):
+
+```
+docker build -t sshdesk-lab-linux lab/linux
+docker run --rm -v $PWD/target/release/sshdesk:/opt/sshdesk:ro -v $PWD/lab/linux/run.sh:/run.sh:ro \
+  sshdesk-lab-linux /run.sh "gtk3-widget-factory & sleep 3; /opt/sshdesk windows"
+```
+
+The plan is one command that runs the same scenario on Linux, web, Android, Windows (local VMs or Proxmox), and macOS/iOS through a Mac node, and returns side-by-side screenshots, tree differences and performance numbers.
 
 ## License
 
