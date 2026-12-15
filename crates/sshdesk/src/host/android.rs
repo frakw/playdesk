@@ -1,0 +1,403 @@
+//! Android driver over `adb`: exposes the exact same `Platform` protocol as Windows/Linux/macOS
+//! so `sshdesk --adb`, `sshdesk host --adb`, and `sshdesk mcp --adb` share one unified interface.
+
+use crate::host::Platform;
+use crate::proto::Node;
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub struct Android {
+    adb_bin: String,
+    serial: Option<String>,
+    nodes: HashMap<u32, Node>,
+}
+
+impl Android {
+    pub fn new(serial: Option<String>) -> Self {
+        let adb_bin = resolve_adb();
+        Self { adb_bin, serial, nodes: HashMap::new() }
+    }
+
+    fn adb_cmd(&self) -> Command {
+        let mut c = Command::new(&self.adb_bin);
+        if let Some(s) = &self.serial
+            && !s.is_empty()
+        {
+            c.args(["-s", s]);
+        }
+        c
+    }
+
+    fn adb_text(&self, args: &[&str]) -> Result<String> {
+        let out = self
+            .adb_cmd()
+            .args(args)
+            .output()
+            .with_context(|| format!("run `{} {}`", self.adb_bin, args.join(" ")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("adb {} failed: {}", args.join(" "), if err.is_empty() { "non-zero exit" } else { &err });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn adb_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = self
+            .adb_cmd()
+            .args(args)
+            .output()
+            .with_context(|| format!("run `{} {}`", self.adb_bin, args.join(" ")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("adb {} failed: {}", args.join(" "), err);
+        }
+        Ok(out.stdout)
+    }
+
+    fn dump_tree(&mut self, max_nodes: usize, include_all: bool) -> Result<(Vec<Node>, bool)> {
+        let mut xml = String::new();
+        for _ in 0..3 {
+            let _ = self.adb_text(&["shell", "uiautomator", "dump", "/sdcard/sshdesk_ui.xml"]);
+            if let Ok(raw) = self.adb_text(&["shell", "cat", "/sdcard/sshdesk_ui.xml"])
+                && raw.contains("<node ")
+            {
+                xml = raw;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if xml.is_empty() {
+            bail!("uiautomator dump returned empty hierarchy (is an Android device or emulator online?)");
+        }
+        let all_nodes = parse_uiautomator_xml(&xml, include_all);
+        let truncated = all_nodes.len() > max_nodes;
+        let nodes: Vec<Node> = all_nodes.into_iter().take(max_nodes).collect();
+        self.nodes.clear();
+        for n in &nodes {
+            self.nodes.insert(n.id, n.clone());
+        }
+        Ok((nodes, truncated))
+    }
+
+    fn tap_xy(&self, x: i32, y: i32) -> Result<Value> {
+        self.adb_text(&["shell", "input", "tap", &x.to_string(), &y.to_string()])?;
+        Ok(json!({ "ok": format!("tapped ({x}, {y})") }))
+    }
+
+    fn node_center(&self, id: u32) -> Result<(i32, i32)> {
+        let n = self.nodes.get(&id).with_context(|| format!("unknown element id {id}; run `tree` first"))?;
+        Ok((n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2))
+    }
+
+    fn current_activity(&self) -> (String, [i32; 4]) {
+        let size_out = self.adb_text(&["shell", "wm", "size"]).unwrap_or_default();
+        let (mut w, mut h) = (1080, 2400);
+        if let Some(dim) = size_out.lines().rev().find_map(|l| l.split(':').nth(1)) {
+            let mut parts = dim.trim().split('x');
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                w = a.trim().parse().unwrap_or(w);
+                h = b.trim().parse().unwrap_or(h);
+            }
+        }
+        let act_out = self
+            .adb_text(&["shell", "dumpsys", "activity", "activities"])
+            .unwrap_or_default();
+        let focused = act_out
+            .lines()
+            .find(|l| l.contains("mResumedActivity") || l.contains("topResumedActivity"))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| "Android Screen".into());
+        (focused, [0, 0, w, h])
+    }
+}
+
+impl Platform for Android {
+    fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "windows" => {
+                let (title, rect) = self.current_activity();
+                let node = Node {
+                    id: 1,
+                    depth: 0,
+                    role: "window".into(),
+                    name: title,
+                    value: None,
+                    automation_id: String::new(),
+                    rect,
+                    states: vec![],
+                    actions: vec![],
+                    pid: None,
+                };
+                Ok(json!({ "nodes": [node] }))
+            }
+            "tree" => {
+                let max = p.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
+                let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let (nodes, truncated) = self.dump_tree(max, all)?;
+                Ok(json!({ "nodes": nodes, "truncated": truncated }))
+            }
+            "wait" => {
+                let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
+                let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
+                let start = Instant::now();
+                loop {
+                    if let Ok((nodes, _)) = self.dump_tree(400, true)
+                        && let Some(found) = nodes.into_iter().find(|n| {
+                            n.name.to_lowercase().contains(&text)
+                                || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
+                        })
+                    {
+                        return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
+                    }
+                    if start.elapsed() >= timeout {
+                        bail!("timed out waiting for `{text}` on Android");
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
+            "invoke" | "toggle" | "select" | "focus" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                let (x, y) = self.node_center(id)?;
+                self.tap_xy(x, y)
+            }
+            "click" => {
+                if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let (x, y) = self.node_center(id as u32)?;
+                    self.tap_xy(x, y)
+                } else {
+                    let x = p.get("x").and_then(Value::as_i64).context("click needs id or x/y")? as i32;
+                    let y = p.get("y").and_then(Value::as_i64).context("click needs id or x/y")? as i32;
+                    self.tap_xy(x, y)
+                }
+            }
+            "set_value" | "type" => {
+                let text = p
+                    .get("value")
+                    .or_else(|| p.get("text"))
+                    .and_then(Value::as_str)
+                    .context("missing text/value")?;
+                if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let (x, y) = self.node_center(id as u32)?;
+                    let _ = self.tap_xy(x, y);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let escaped = text.replace(' ', "%s");
+                self.adb_text(&["shell", "input", "text", &escaped])?;
+                Ok(json!({ "ok": "typed" }))
+            }
+            "key" => {
+                let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?.to_lowercase();
+                let code = match keys.as_str() {
+                    "back" | "escape" | "esc" => "4",
+                    "home" => "3",
+                    "enter" | "return" => "66",
+                    "tab" => "61",
+                    "backspace" | "del" => "67",
+                    "up" => "19",
+                    "down" => "20",
+                    "left" => "21",
+                    "right" => "22",
+                    "menu" => "82",
+                    other => other,
+                };
+                self.adb_text(&["shell", "input", "keyevent", code])?;
+                Ok(json!({ "ok": format!("keyevent {code}") }))
+            }
+            "shot" => {
+                let png = self.adb_bytes(&["exec-out", "screencap", "-p"])?;
+                if let Some(path) = p.get("path").and_then(Value::as_str) {
+                    std::fs::write(path, &png).with_context(|| format!("write {path}"))?;
+                    Ok(json!({ "path": path, "bytes": png.len() }))
+                } else {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    let (_, rect) = self.current_activity();
+                    Ok(json!({ "png_base64": b64, "width": rect[2], "height": rect[3], "bytes": png.len() }))
+                }
+            }
+            "launch" => {
+                let cmd = p.get("cmd").and_then(Value::as_str).context("missing package or component in cmd")?;
+                if cmd.contains('/') {
+                    self.adb_text(&["shell", "am", "start", "-n", cmd])?;
+                } else {
+                    self.adb_text(&["shell", "monkey", "-p", cmd, "-c", "android.intent.category.LAUNCHER", "1"])?;
+                }
+                Ok(json!({ "ok": format!("launched {cmd}") }))
+            }
+            "kill" => {
+                let target = p
+                    .get("pid")
+                    .map(|v| v.to_string())
+                    .context("missing pid")?;
+                let _ = self.adb_text(&["shell", "kill", &target]);
+                Ok(json!({ "ok": true }))
+            }
+            "proc" => {
+                let pid = p.get("pid").and_then(Value::as_u64).context("missing pid")?;
+                let mem = self.adb_text(&["shell", "dumpsys", "meminfo", &pid.to_string()]).unwrap_or_default();
+                let pss_kb = mem
+                    .lines()
+                    .find(|l| l.contains("TOTAL PSS:") || l.trim_start().starts_with("TOTAL "))
+                    .and_then(|l| l.split_whitespace().find_map(|tok| tok.parse::<u64>().ok()))
+                    .unwrap_or(0);
+                Ok(json!({
+                    "pid": pid,
+                    "processes": [{ "pid": pid, "name": "android" }],
+                    "cpu_percent": Value::Null,
+                    "working_set_mb": (pss_kb as f64 / 1024.0 * 10.0).round() / 10.0,
+                    "private_mb": Value::Null,
+                    "gpu_engines_percent": {},
+                    "gpu_dedicated_mb": Value::Null,
+                    "gpu_shared_mb": Value::Null,
+                }))
+            }
+            "gpu" => {
+                let gl = self.adb_text(&["shell", "getprop", "ro.hardware.egl"]).unwrap_or_default();
+                Ok(json!({ "adapters": [{ "name": gl.trim() }] }))
+            }
+            _ => bail!("`{method}` is not supported on Android"),
+        }
+    }
+}
+
+fn resolve_adb() -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = format!("{home}/android/sdk/platform-tools/adb");
+        if std::path::Path::new(&cand).exists() {
+            return cand;
+        }
+    }
+    "adb".into()
+}
+
+fn attr<'a>(tag: &'a str, key: &str) -> &'a str {
+    let pat = format!("{key}=\"");
+    let Some(start) = tag.find(&pat) else { return "" };
+    let rest = &tag[start + pat.len()..];
+    let Some(end) = rest.find('"') else { return "" };
+    &rest[..end]
+}
+
+fn parse_bounds(s: &str) -> Option<[i32; 4]> {
+    let nums: Vec<i32> = s
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if nums.len() != 4 {
+        return None;
+    }
+    Some([nums[0], nums[1], (nums[2] - nums[0]).max(0), (nums[3] - nums[1]).max(0)])
+}
+
+pub fn parse_uiautomator_xml(xml: &str, include_all: bool) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut id_counter: u32 = 1;
+    let mut depth: u16 = 0;
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find('<') {
+        let start = pos + rel;
+        let Some(end_rel) = xml[start..].find('>') else { break };
+        let end = start + end_rel;
+        let tag = &xml[start + 1..end];
+        pos = end + 1;
+
+        if tag.starts_with("/node") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if !tag.starts_with("node ") {
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let cls = attr(tag, "class").rsplit('.').next().unwrap_or("view").to_lowercase();
+        let text = attr(tag, "text");
+        let desc = attr(tag, "content-desc");
+        let res_id = attr(tag, "resource-id").rsplit('/').next().unwrap_or("");
+        let clickable = attr(tag, "clickable") == "true";
+        let enabled = attr(tag, "enabled") != "false";
+        let focused = attr(tag, "focused") == "true";
+        let checked = attr(tag, "checked") == "true";
+        let scrollable = attr(tag, "scrollable") == "true";
+        let rect = parse_bounds(attr(tag, "bounds")).unwrap_or([0, 0, 0, 0]);
+
+        let name = if !text.is_empty() { text } else { desc };
+        let keep = include_all || !name.is_empty() || clickable || scrollable || !res_id.is_empty();
+        if keep && (include_all || (rect[2] > 0 && rect[3] > 0)) {
+            let mut states = Vec::new();
+            if !enabled {
+                states.push("disabled".into());
+            }
+            if focused {
+                states.push("focused".into());
+            }
+            if checked {
+                states.push("checked".into());
+            }
+            let mut actions = Vec::new();
+            if clickable {
+                actions.push("invoke".into());
+            }
+            if scrollable {
+                actions.push("scroll".into());
+            }
+            if cls.contains("edittext") {
+                actions.push("set_value".into());
+            }
+            out.push(Node {
+                id: id_counter,
+                depth,
+                role: cls,
+                name: name.to_string(),
+                value: if !text.is_empty() && !desc.is_empty() && text != desc {
+                    Some(desc.to_string())
+                } else {
+                    None
+                },
+                automation_id: res_id.to_string(),
+                rect,
+                states,
+                actions,
+                pid: None,
+            });
+            id_counter += 1;
+        }
+        if !self_closing {
+            depth = depth.saturating_add(1);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bounds_works() {
+        assert_eq!(parse_bounds("[10,20][110,70]"), Some([10, 20, 100, 50]));
+        assert_eq!(parse_bounds("invalid"), None);
+    }
+
+    #[test]
+    fn parse_uiautomator_extracts_clickable_and_text_nodes() {
+        let xml = r#"<hierarchy rotation="0">
+            <node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
+                <node class="android.widget.Button" text="Login" resource-id="com.demo:id/btn_login" clickable="true" enabled="true" bounds="[100,200][500,320]" />
+                <node class="android.widget.EditText" content-desc="Username" clickable="true" focused="true" bounds="[100,400][900,500]" />
+            </node>
+        </hierarchy>"#;
+        let nodes = parse_uiautomator_xml(xml, false);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].role, "button");
+        assert_eq!(nodes[0].name, "Login");
+        assert_eq!(nodes[0].automation_id, "btn_login");
+        assert_eq!(nodes[0].rect, [100, 200, 400, 120]);
+        assert_eq!(nodes[1].role, "edittext");
+        assert_eq!(nodes[1].name, "Username");
+        assert!(nodes[1].actions.contains(&"set_value".to_string()));
+    }
+}

@@ -1,41 +1,54 @@
-//! sshdesk: let an AI agent drive and measure desktop apps over SSH, with text instead of screenshots.
+//! sshdesk: let an AI agent drive and measure desktop & Android apps over SSH, with text instead of screenshots.
 
 mod host;
 mod mcp;
 mod pipe;
 mod proto;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
 
 #[derive(Parser)]
-#[command(version, about = "Drive and measure desktop apps over SSH, with text instead of screenshots")]
+#[command(version, about = "Drive and measure native apps over SSH, with text instead of screenshots")]
 struct Cli {
     /// Print raw JSON instead of compact text
     #[arg(long, global = true)]
     json: bool,
+    /// Drive a remote machine over SSH (runs `ssh HOST <remote-bin> bridge`)
+    #[arg(long, global = true)]
+    ssh: Option<String>,
+    /// sshdesk binary path on the remote SSH machine
+    #[arg(long, global = true, default_value = "sshdesk")]
+    remote_bin: String,
+    /// Drive an Android device or emulator directly via `adb` (optional device serial)
+    #[arg(long, global = true)]
+    adb: bool,
+    /// Specific Android `adb -s <SERIAL>` device serial (implies `--adb`)
+    #[arg(long, global = true)]
+    adb_serial: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the host (inside the interactive desktop session)
+    /// Run the host (inside the interactive desktop session, or with --adb for Android)
     Host,
     /// Start the host in the desktop session now and at every logon (Windows: a scheduled task)
     Install,
     /// Connect stdin/stdout to the host (what an agent runs through `ssh <machine> sshdesk bridge`)
     Bridge,
-    /// Model Context Protocol server on stdio (for AI agents); with --ssh, drives that machine
+    /// Model Context Protocol server on stdio (for AI agents); supports --ssh or --adb
     Mcp {
-        /// SSH destination whose desktop to drive (default: this machine)
+        /// SSH destination whose desktop to drive (overrides global --ssh)
         #[arg(long)]
         ssh: Option<String>,
         /// sshdesk command on the remote machine
-        #[arg(long, default_value = "sshdesk")]
-        remote_bin: String,
+        #[arg(long)]
+        remote_bin: Option<String>,
     },
     /// List top-level windows
     Windows,
@@ -93,7 +106,7 @@ enum Cmd {
         #[arg(long)]
         id: Option<u32>,
     },
-    /// Press keys, e.g. "ctrl+l", "enter", "alt+f4"
+    /// Press keys, e.g. "ctrl+l", "enter", "alt+f4", "back"
     Key { keys: String },
     /// Save a PNG of a window or element (on the host machine)
     Shot {
@@ -106,7 +119,7 @@ enum Cmd {
         #[arg(short, long)]
         out: Option<String>,
     },
-    /// Start a program in the desktop session
+    /// Start a program in the desktop session (or Android package with --adb)
     Launch {
         cmd: String,
         /// Arguments for the program (may start with `-`)
@@ -123,15 +136,46 @@ enum Cmd {
     },
     /// Graphics adapters
     Gpu,
+    /// Query live frame timing & input-to-frame metrics from an in-app `sshdesk-probe`
+    Metrics {
+        /// Application name passed to `sshdesk_probe::Probe::start(app)`
+        #[arg(long)]
+        app: String,
+    },
+    /// Interact with an in-app `sshdesk-probe` (tree, state, actions, action)
+    App {
+        /// Application name passed to `sshdesk_probe::Probe::start(app)`
+        #[arg(long)]
+        app: String,
+        /// Operation: tree | state | actions | action
+        #[arg(default_value = "tree")]
+        op: String,
+        /// Action name when op = "action"
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional JSON arguments when op = "action"
+        #[arg(long)]
+        args: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let adb_opt: Option<Option<String>> = if cli.adb || cli.adb_serial.is_some() {
+        Some(cli.adb_serial.clone())
+    } else {
+        None
+    };
+
     let (method, params) = match cli.cmd {
-        Cmd::Host => return host::run(),
+        Cmd::Host => return host::run(adb_opt),
         Cmd::Install => return install(),
         Cmd::Bridge => return bridge(),
-        Cmd::Mcp { ssh, remote_bin } => return mcp::run(ssh, remote_bin),
+        Cmd::Mcp { ssh, remote_bin } => {
+            let eff_ssh = ssh.or(cli.ssh);
+            let eff_bin = remote_bin.unwrap_or(cli.remote_bin);
+            return mcp::run(eff_ssh, eff_bin, adb_opt);
+        }
         Cmd::Windows => ("windows", json!({})),
         Cmd::Tree { window, pid, depth, max, all } => ("tree", json!({ "window": window, "pid": pid, "depth": depth, "max": max, "all": all })),
         Cmd::Wait { text, window, pid, timeout_ms } => ("wait", json!({ "text": text, "window": window, "pid": pid, "timeout_ms": timeout_ms })),
@@ -150,16 +194,69 @@ fn main() -> Result<()> {
         Cmd::Kill { pid } => ("kill", json!({ "pid": pid })),
         Cmd::Proc { pid, sample_ms } => ("proc", json!({ "pid": pid, "sample_ms": sample_ms })),
         Cmd::Gpu => ("gpu", json!({})),
+        Cmd::Metrics { app } => ("probe_metrics", json!({ "app": app })),
+        Cmd::App { app, op, name, args } => {
+            let parsed_args = match args {
+                Some(raw) => serde_json::from_str::<Value>(&raw).context("parse --args JSON")?,
+                None => Value::Null,
+            };
+            let m = match op.as_str() {
+                "tree" | "nodes" => "probe_tree",
+                "state" => "probe_state",
+                "actions" => "probe_actions",
+                "action" | "invoke" => "probe_action",
+                other => bail!("unknown app op `{other}` (expected: tree, state, actions, action)"),
+            };
+            (m, json!({ "app": app, "name": name, "args": parsed_args }))
+        }
     };
+
     let params = strip_nulls(params);
-    let mut c = pipe::Client::connect()?;
-    let v = c.call(method, params)?;
+    let v = if let Some(serial) = adb_opt {
+        let mut android = host::android::Android::new(serial);
+        host::dispatch(&mut android, method, &params)?
+    } else if let Some(ssh_host) = cli.ssh.as_deref() {
+        call_over_ssh(ssh_host, &cli.remote_bin, method, params)?
+    } else if method.starts_with("probe_") {
+        let app = params.get("app").and_then(Value::as_str).context("missing --app")?.to_string();
+        sshdesk_probe::query_probe(&app, method.trim_start_matches("probe_"), params)?
+    } else {
+        let mut c = pipe::Client::connect()?;
+        c.call(method, params)?
+    };
+
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         print!("{}", render(method, &v));
     }
     Ok(())
+}
+
+fn call_over_ssh(host: &str, remote_bin: &str, method: &str, params: Value) -> Result<Value> {
+    let mut child = Command::new("ssh")
+        .args(["-T", host, remote_bin, "bridge"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start ssh to {host}"))?;
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!({ "id": 1, "method": method, "params": params }))?;
+        stdin.flush()?;
+    }
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let n = stdout.read_line(&mut line)?;
+    let _ = child.wait();
+    if n == 0 {
+        bail!("ssh bridge closed (is `sshdesk host` running on {host}?)");
+    }
+    let r: proto::Response = serde_json::from_str(&line)?;
+    match (r.result, r.error) {
+        (_, Some(e)) => bail!("{e}"),
+        (r, None) => Ok(r.unwrap_or(Value::Null)),
+    }
 }
 
 fn strip_nulls(mut v: Value) -> Value {
@@ -180,10 +277,28 @@ fn render(method: &str, v: &Value) -> String {
             }
             s
         }
+        "probe_metrics" => {
+            let mut s = format!(
+                "frames: {} in {}s  fps {}  p50 {}ms  p95 {}ms  p99 {}ms  dropped {}\n",
+                v["sample_count"], v["window_secs"], v["fps"], v["p50_ms"], v["p95_ms"], v["p99_ms"], v["dropped"]
+            );
+            if v["input_samples"].as_u64().unwrap_or(0) > 0 {
+                s.push_str(&format!(
+                    "input->frame: p50 {}ms  p95 {}ms  ({} samples)\n",
+                    v["input_p50_ms"], v["input_p95_ms"], v["input_samples"]
+                ));
+            }
+            s
+        }
         "proc" => {
             let mut s = format!(
                 "cpu {}%  working set {} MB  private {} MB  ({} processes)\ngpu dedicated {} MB  shared {} MB",
-                v["cpu_percent"], v["working_set_mb"], v["private_mb"], v["processes"].as_array().map_or(0, |a| a.len()), v["gpu_dedicated_mb"], v["gpu_shared_mb"]
+                v["cpu_percent"],
+                v["working_set_mb"],
+                v["private_mb"],
+                v["processes"].as_array().map_or(0, |a| a.len()),
+                v["gpu_dedicated_mb"],
+                v["gpu_shared_mb"]
             );
             if let Some(m) = v["gpu_engines_percent"].as_object() {
                 for (k, x) in m {
@@ -201,7 +316,6 @@ fn render(method: &str, v: &Value) -> String {
 /// so the remote side never needs to know it.
 fn bridge() -> Result<()> {
     let c = pipe::Client::connect()?;
-    // &Stream implements Read and Write, so one handle can be shared by both directions
     let stream = std::sync::Arc::new(c.into_stream().into_inner());
     let recv = stream.clone();
     let to_stdout = std::thread::spawn(move || -> Result<()> {
@@ -242,6 +356,6 @@ fn install() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        anyhow::bail!("on Linux, start `sshdesk host` from your desktop session (e.g. a systemd --user unit or autostart entry)")
+        anyhow::bail!("on Linux/macOS, start `sshdesk host` from your desktop session (e.g. a systemd --user unit or LaunchAgent)")
     }
 }

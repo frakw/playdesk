@@ -1,0 +1,280 @@
+//! macOS desktop host using Accessibility (System Events via JXA/osascript),
+//! `screencapture` for PNG verification shots, and `ps`/`system_profiler` for metrics.
+//!
+//! Requires Accessibility permission for the terminal/host binary in
+//! System Settings → Privacy & Security → Accessibility.
+
+use crate::host::Platform;
+use crate::proto::Node;
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub struct Mac {
+    nodes: HashMap<u32, Node>,
+}
+
+impl Mac {
+    pub fn new() -> Result<Self> {
+        Ok(Self { nodes: HashMap::new() })
+    }
+
+    fn run_jxa(script: &str) -> Result<String> {
+        let out = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .output()
+            .context("run osascript (JXA)")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("macOS Accessibility error: {err}");
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn list_windows(&self) -> Result<Vec<Node>> {
+        let script = r#"
+const se = Application("System Events");
+const out = [];
+let id = 1;
+for (const p of se.applicationProcesses.whose({ backgroundOnly: false })()) {
+  let pid = 0;
+  try { pid = p.unixId(); } catch (e) {}
+  let pname = "";
+  try { pname = p.name(); } catch (e) {}
+  let wins = [];
+  try { wins = p.windows(); } catch (e) {}
+  for (const w of wins) {
+    let title = pname;
+    try { const t = w.name(); if (t) title = t; } catch (e) {}
+    let pos = [0, 0], sz = [0, 0];
+    try { pos = w.position(); sz = w.size(); } catch (e) {}
+    out.push({ id: id++, depth: 0, role: "window", name: title, rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: pid });
+  }
+}
+JSON.stringify(out);
+"#;
+        let raw = Self::run_jxa(script)?;
+        let nodes: Vec<Node> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(nodes)
+    }
+
+    fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize) -> Result<(Vec<Node>, bool)> {
+        let win_filter = serde_json::to_string(&window.unwrap_or(""))?;
+        let pid_filter = pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        let script = format!(
+            r#"
+const se = Application("System Events");
+const wantTitle = {win_filter}.toLowerCase();
+const wantPid = {pid_filter};
+const maxDepth = {max_depth};
+const maxNodes = {max_nodes};
+let targetWin = null;
+let targetPid = null;
+for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
+  let ppid = 0; try {{ ppid = p.unixId(); }} catch (e) {{}}
+  if (wantPid !== null && ppid !== wantPid) continue;
+  let wins = []; try {{ wins = p.windows(); }} catch (e) {{}}
+  for (const w of wins) {{
+    let title = ""; try {{ title = String(w.name() || ""); }} catch (e) {{}}
+    if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
+      targetWin = w; targetPid = ppid; break;
+    }}
+  }}
+  if (targetWin) break;
+}}
+if (!targetWin) {{ JSON.stringify({{ nodes: [], truncated: false }}); }}
+else {{
+  const out = [];
+  let nextId = 1;
+  let truncated = false;
+  function walk(el, depth) {{
+    if (out.length >= maxNodes) {{ truncated = true; return; }}
+    let role = "element", name = "", val = null, pos = [0, 0], sz = [0, 0];
+    try {{ role = String(el.role() || "element").replace(/^AX/, "").toLowerCase(); }} catch (e) {{}}
+    try {{ name = String(el.title() || el.description() || el.name() || ""); }} catch (e) {{}}
+    try {{ const v = el.value(); if (v !== null && v !== undefined && String(v).length < 200) val = String(v); }} catch (e) {{}}
+    try {{ pos = el.position(); sz = el.size(); }} catch (e) {{}}
+    out.push({{ id: nextId++, depth, role, name, value: val, automation_id: "", rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: depth === 0 ? targetPid : null }});
+    if (depth < maxDepth) {{
+      let kids = [];
+      try {{ kids = el.uiElements(); }} catch (e) {{}}
+      for (const k of kids) walk(k, depth + 1);
+    }}
+  }}
+  walk(targetWin, 0);
+  JSON.stringify({{ nodes: out, truncated }});
+}}
+"#
+        );
+        let raw = Self::run_jxa(&script)?;
+        let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "truncated": false }));
+        let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
+        let truncated = v["truncated"].as_bool().unwrap_or(false);
+        self.nodes.clear();
+        for n in &nodes {
+            self.nodes.insert(n.id, n.clone());
+        }
+        Ok((nodes, truncated))
+    }
+}
+
+impl Platform for Mac {
+    fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "windows" => Ok(json!({ "nodes": self.list_windows()? })),
+            "tree" => {
+                let win = p.get("window").and_then(Value::as_str);
+                let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
+                let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8) as u32;
+                let max = p.get("max").and_then(Value::as_u64).unwrap_or(300) as usize;
+                let (nodes, truncated) = self.tree(win, pid, depth, max)?;
+                Ok(json!({ "nodes": nodes, "truncated": truncated }))
+            }
+            "wait" => {
+                let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
+                let win = p.get("window").and_then(Value::as_str);
+                let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
+                let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
+                let start = Instant::now();
+                loop {
+                    if let Ok((nodes, _)) = self.tree(win, pid, 8, 300)
+                        && let Some(found) = nodes.into_iter().find(|n| {
+                            n.name.to_lowercase().contains(&text)
+                                || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
+                        })
+                    {
+                        return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
+                    }
+                    if start.elapsed() >= timeout {
+                        bail!("timed out waiting for `{text}`");
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+            "click" | "invoke" => {
+                let (x, y) = if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let n = self.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
+                    (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2)
+                } else {
+                    (
+                        p.get("x").and_then(Value::as_i64).context("missing id or x/y")? as i32,
+                        p.get("y").and_then(Value::as_i64).context("missing id or x/y")? as i32,
+                    )
+                };
+                // Click via CoreGraphics CGEvent through Python/osascript or cliclick if available
+                if Command::new("cliclick").arg(format!("c:{x},{y}")).status().is_ok_and(|s| s.success()) {
+                    return Ok(json!({ "ok": format!("clicked ({x}, {y})") }));
+                }
+                let script = format!(
+                    r#"ObjC.import('CoreGraphics');
+const p = {{x: {x}, y: {y}}};
+const down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p, $.kCGMouseButtonLeft);
+const up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p, $.kCGMouseButtonLeft);
+$.CGEventPost($.kCGHIDEventTap, down);
+$.CGEventPost($.kCGHIDEventTap, up);"#
+                );
+                Self::run_jxa(&script)?;
+                Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
+            }
+            "type" | "set_value" => {
+                let text = p.get("value").or_else(|| p.get("text")).and_then(Value::as_str).context("missing text")?;
+                let escaped = serde_json::to_string(text)?;
+                Self::run_jxa(&format!(r#"Application("System Events").keystroke({escaped});"#))?;
+                Ok(json!({ "ok": "typed" }))
+            }
+            "key" => {
+                let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?.to_lowercase();
+                let code = match keys.as_str() {
+                    "enter" | "return" => 36,
+                    "escape" | "esc" => 53,
+                    "tab" => 48,
+                    "space" => 49,
+                    "backspace" | "delete" => 51,
+                    "up" => 126,
+                    "down" => 125,
+                    "left" => 123,
+                    "right" => 124,
+                    _ => bail!("unsupported key `{keys}` on macOS"),
+                };
+                Self::run_jxa(&format!(r#"Application("System Events").keyCode({code});"#))?;
+                Ok(json!({ "ok": format!("key {keys}") }))
+            }
+            "shot" => {
+                let tmp = std::env::temp_dir().join(format!("sshdesk-shot-{}.png", std::process::id()));
+                let out_path = p.get("path").and_then(Value::as_str).map(std::path::PathBuf::from).unwrap_or_else(|| tmp.clone());
+                let mut cmd = Command::new("screencapture");
+                cmd.arg("-x");
+                if let Some(id) = p.get("id").and_then(Value::as_u64)
+                    && let Some(n) = self.nodes.get(&(id as u32))
+                {
+                    cmd.args(["-R", &format!("{},{},{},{}", n.rect[0], n.rect[1], n.rect[2], n.rect[3])]);
+                }
+                cmd.arg(&out_path);
+                let st = cmd.status().context("run screencapture")?;
+                if !st.success() {
+                    bail!("screencapture failed (grant Screen Recording permission in System Settings)");
+                }
+                if p.get("path").is_some() {
+                    let bytes = std::fs::metadata(&out_path)?.len();
+                    Ok(json!({ "path": out_path, "bytes": bytes }))
+                } else {
+                    let png = std::fs::read(&out_path)?;
+                    let _ = std::fs::remove_file(&out_path);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    Ok(json!({ "png_base64": b64, "width": 0, "height": 0, "bytes": png.len() }))
+                }
+            }
+            "launch" => {
+                let cmd = p.get("cmd").and_then(Value::as_str).context("missing cmd")?;
+                let args: Vec<String> = p
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let child = Command::new(cmd)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("start {cmd}"))?;
+                Ok(json!({ "pid": child.id() }))
+            }
+            "kill" => {
+                let pid = p.get("pid").and_then(Value::as_u64).context("missing pid")?;
+                let ok = Command::new("kill").arg(pid.to_string()).status()?.success();
+                Ok(json!({ "ok": ok }))
+            }
+            "proc" => {
+                let pid = p.get("pid").and_then(Value::as_u64).context("missing pid")?;
+                let out = Command::new("ps")
+                    .args(["-o", "pcpu=,rss=", "-p", &pid.to_string()])
+                    .output()?;
+                let line = String::from_utf8_lossy(&out.stdout);
+                let mut parts = line.split_whitespace();
+                let cpu: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let rss_kb: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                Ok(json!({
+                    "pid": pid,
+                    "processes": [{ "pid": pid, "name": "macos" }],
+                    "cpu_percent": cpu,
+                    "working_set_mb": (rss_kb / 1024.0 * 10.0).round() / 10.0,
+                    "private_mb": Value::Null,
+                    "gpu_engines_percent": {},
+                    "gpu_dedicated_mb": Value::Null,
+                    "gpu_shared_mb": Value::Null,
+                }))
+            }
+            "gpu" => {
+                let out = Command::new("system_profiler").args(["SPDisplaysDataType", "-json"]).output()?;
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+                Ok(json!({ "adapters": v["SPDisplaysDataType"] }))
+            }
+            _ => bail!("`{method}` is not supported on macOS"),
+        }
+    }
+}

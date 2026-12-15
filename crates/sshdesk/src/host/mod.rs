@@ -5,15 +5,18 @@
 
 use crate::pipe;
 use crate::proto::{Request, Response};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use interprocess::local_socket::{ListenerOptions, prelude::*};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 
-#[cfg(windows)]
-mod windows;
+pub mod android;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
 
 /// Platform side of the host.
 pub trait Platform {
@@ -28,7 +31,10 @@ impl Platform for Unsupported {
     }
 }
 
-fn platform() -> Result<Box<dyn Platform>> {
+fn platform(adb_serial: Option<Option<String>>) -> Result<Box<dyn Platform>> {
+    if let Some(serial) = adb_serial {
+        return Ok(Box::new(android::Android::new(serial)));
+    }
     #[cfg(windows)]
     {
         Ok(Box::new(windows::Win::new()?))
@@ -37,20 +43,36 @@ fn platform() -> Result<Box<dyn Platform>> {
     {
         Ok(Box::new(linux::Lin::new()?))
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::Mac::new()?))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Ok(Box::new(Unsupported))
     }
 }
 
-pub fn run() -> Result<()> {
+/// Dispatch request to either the in-app `sshdesk-probe` IPC bridge or the OS `Platform`.
+pub fn dispatch(plat: &mut dyn Platform, method: &str, params: &Value) -> Result<Value> {
+    if let Some(probe_op) = method.strip_prefix("probe_") {
+        let app = params
+            .get("app")
+            .and_then(Value::as_str)
+            .context("missing `app` parameter for probe query")?;
+        return sshdesk_probe::query_probe(app, probe_op, params.clone());
+    }
+    plat.handle(method, params)
+}
+
+pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     // Started by the logon task, the host would otherwise keep a console window open on the desktop
     #[cfg(windows)]
     unsafe {
         let _ = ::windows::Win32::System::Console::FreeConsole();
     }
     let token = pipe::new_token()?;
-    let mut plat = platform()?;
+    let mut plat = platform(adb_serial)?;
     let listener = ListenerOptions::new().name(pipe::pipe_name()?).create_sync()?;
     eprintln!("sshdesk host: listening for {}", pipe::user_name());
     for conn in listener.incoming() {
@@ -88,7 +110,7 @@ fn serve(conn: interprocess::local_socket::Stream, token: &str, plat: &mut dyn P
                 }
             }
             Ok(req) if !authed => Response::err(req.id, "say hello with the token first"),
-            Ok(req) => match plat.handle(&req.method, &req.params) {
+            Ok(req) => match dispatch(plat, &req.method, &req.params) {
                 Ok(v) => Response::ok(req.id, v),
                 Err(e) => Response::err(req.id, format!("{e:#}")),
             },

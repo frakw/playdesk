@@ -10,14 +10,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::{AccessibilityConnection, CoordType, Interface, ObjectRefOwned, State};
+use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct Lin {
     conn: AccessibilityConnection,
     /// Elements from the last `tree` / `windows` call, by id
     cache: HashMap<u32, ObjectRefOwned>,
+    /// Bounding rects from the last `tree` / `windows` call, by id
+    rects: HashMap<u32, [i32; 4]>,
 }
 
 fn e(err: impl std::fmt::Display) -> anyhow::Error {
@@ -29,7 +33,7 @@ impl Lin {
         // Toolkits only publish their tree while session accessibility is on
         let _ = pollster::block_on(atspi::connection::set_session_accessibility(true));
         let conn = pollster::block_on(AccessibilityConnection::new()).map_err(|err| anyhow!("AT-SPI bus: {err} (is at-spi2-core running in this session?)"))?;
-        Ok(Lin { conn, cache: HashMap::new() })
+        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new() })
     }
 
     fn z(&self) -> &zbus::Connection {
@@ -160,6 +164,7 @@ impl Lin {
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
         self.cache.clear();
+        self.rects.clear();
         let mut nodes = Vec::new();
         let mut stack = vec![(win, 0u16)];
         let mut truncated = false;
@@ -173,6 +178,7 @@ impl Lin {
             if !all && depth > 0 && !showing {
                 continue;
             }
+            self.rects.insert(id, node.rect);
             nodes.push(node);
             if depth < max_depth
                 && let Ok(p) = self.proxy(&r).await {
@@ -187,11 +193,14 @@ impl Lin {
 
     async fn windows(&mut self) -> Result<Value> {
         self.cache.clear();
+        self.rects.clear();
+        self.rects.clear();
         let mut out = Vec::new();
         for (i, w) in self.top_windows().await?.into_iter().enumerate() {
             let id = i as u32 + 1;
             if let Ok((mut n, _)) = self.node(&w, id, 0).await {
                 n.actions.clear();
+                self.rects.insert(id, n.rect);
                 out.push(n);
                 self.cache.insert(id, w);
             }
@@ -273,7 +282,66 @@ impl Lin {
                 Ok(json!({ "ok": ok }))
             }
             "proc" => procfs::process(p.get("pid").and_then(Value::as_u64).context("missing pid")? as u32, p.get("sample_ms").and_then(Value::as_u64).unwrap_or(1000)),
-            "click" | "type" | "key" | "shot" | "gpu" => bail!("`{method}` is not supported on Linux yet; use invoke / set_value / focus"),
+            "click" => {
+                let (x, y) = if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let rect = self.rects.get(&(id as u32)).with_context(|| format!("no bounds for element {id}; run `tree` first"))?;
+                    (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+                } else {
+                    (
+                        p.get("x").and_then(Value::as_i64).context("click needs id or x/y")? as i32,
+                        p.get("y").and_then(Value::as_i64).context("click needs id or x/y")? as i32,
+                    )
+                };
+                let btn = match p.get("button").and_then(Value::as_str).unwrap_or("left") {
+                    "right" => "3",
+                    "middle" => "2",
+                    _ => "1",
+                };
+                let st = Command::new("xdotool")
+                    .args(["mousemove", "--sync", &x.to_string(), &y.to_string(), "click", btn])
+                    .status()
+                    .context("run `xdotool` (install xdotool for synthetic mouse clicks on X11)")?;
+                if !st.success() {
+                    bail!("xdotool click failed");
+                }
+                Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
+            }
+            "type" => {
+                let text = p.get("text").and_then(Value::as_str).context("missing text")?;
+                let st = Command::new("xdotool")
+                    .args(["type", "--clearmodifiers", "--", text])
+                    .status()
+                    .context("run `xdotool` (install xdotool for typing without an element id)")?;
+                if !st.success() {
+                    bail!("xdotool type failed");
+                }
+                Ok(json!({ "ok": "typed" }))
+            }
+            "key" => {
+                let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?;
+                let xkey = match keys.to_lowercase().as_str() {
+                    "enter" | "return" => "Return".to_string(),
+                    "escape" | "esc" => "Escape".to_string(),
+                    "tab" => "Tab".to_string(),
+                    "backspace" => "BackSpace".to_string(),
+                    "space" => "space".to_string(),
+                    "up" => "Up".to_string(),
+                    "down" => "Down".to_string(),
+                    "left" => "Left".to_string(),
+                    "right" => "Right".to_string(),
+                    _ => keys.to_string(),
+                };
+                let st = Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", &xkey])
+                    .status()
+                    .context("run `xdotool` (install xdotool for key injection on X11)")?;
+                if !st.success() {
+                    bail!("xdotool key failed");
+                }
+                Ok(json!({ "ok": format!("key {xkey}") }))
+            }
+            "shot" => linux_shot(p, &self.rects),
+            "gpu" => linux_gpu(),
             _ => bail!("unknown method `{method}`"),
         }
     }
@@ -283,6 +351,71 @@ impl Platform for Lin {
     fn handle(&mut self, method: &str, params: &Value) -> Result<Value> {
         pollster::block_on(self.act(method, params))
     }
+}
+
+fn linux_shot(p: &Value, rects: &HashMap<u32, [i32; 4]>) -> Result<Value> {
+    let tmp = std::env::temp_dir().join(format!("sshdesk-shot-{}.png", std::process::id()));
+    let out_path = p
+        .get("path")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.clone());
+
+    let crop = p
+        .get("id")
+        .and_then(Value::as_u64)
+        .and_then(|id| rects.get(&(id as u32)).copied());
+
+    let ok = if let Some([x, y, w, h]) = crop
+        && w > 0
+        && h > 0
+    {
+        Command::new("import")
+            .args(["-window", "root", "-crop", &format!("{w}x{h}+{x}+{y}"), &out_path.to_string_lossy()])
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        Command::new("import")
+            .args(["-window", "root", &out_path.to_string_lossy()])
+            .status()
+            .is_ok_and(|s| s.success())
+            || Command::new("scrot")
+                .args(["-o", &out_path.to_string_lossy()])
+                .status()
+                .is_ok_and(|s| s.success())
+            || Command::new("gnome-screenshot")
+                .args(["-f", &out_path.to_string_lossy()])
+                .status()
+                .is_ok_and(|s| s.success())
+    };
+    if !ok {
+        bail!("Linux screenshot failed (install `imagemagick` (`import`) or `scrot` on X11)");
+    }
+
+    if p.get("path").is_some() {
+        let bytes = std::fs::metadata(&out_path)?.len();
+        Ok(json!({ "path": out_path, "bytes": bytes }))
+    } else {
+        let png = std::fs::read(&out_path)?;
+        let _ = std::fs::remove_file(&out_path);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        Ok(json!({ "png_base64": b64, "width": crop.map_or(0, |r| r[2]), "height": crop.map_or(0, |r| r[3]), "bytes": png.len() }))
+    }
+}
+
+fn linux_gpu() -> Result<Value> {
+    let mut adapters = Vec::new();
+    if let Ok(out) = Command::new("lspci").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if line.contains("VGA") || line.contains("3D controller") || line.contains("Display controller") {
+                adapters.push(json!({ "name": line.trim() }));
+            }
+        }
+    }
+    Ok(json!({ "adapters": adapters }))
 }
 
 /// Process numbers from /proc: a process and its descendants

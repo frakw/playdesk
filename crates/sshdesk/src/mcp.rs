@@ -1,8 +1,9 @@
-//! `sshdesk mcp [--ssh HOST]`: a Model Context Protocol server on stdio.
+//! `sshdesk mcp [--ssh HOST | --adb]`: a Model Context Protocol server on stdio.
 //!
-//! Each tool maps to one host method. With `--ssh`, requests go through
-//! `ssh HOST sshdesk bridge`; without it, to the host on this machine.
+//! Each tool maps to one host method (or an in-app `sshdesk-probe` query).
+//! Supports local desktop hosts, remote hosts over SSH (`--ssh`), and Android devices (`--adb`).
 
+use crate::host::{self, android::Android};
 use crate::pipe;
 use crate::proto::{self, Node};
 use anyhow::{Context, Result, bail};
@@ -10,14 +11,17 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-/// Where host requests go
 enum Upstream {
     Local(pipe::Client),
+    Android(Android),
     Ssh { _child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>, next: u64 },
 }
 
 impl Upstream {
-    fn open(ssh: Option<&str>, remote_bin: &str) -> Result<Upstream> {
+    fn open(ssh: Option<&str>, remote_bin: &str, adb: Option<Option<String>>) -> Result<Upstream> {
+        if let Some(serial) = adb {
+            return Ok(Upstream::Android(Android::new(serial)));
+        }
         match ssh {
             None => Ok(Upstream::Local(pipe::Client::connect()?)),
             Some(host) => {
@@ -37,6 +41,7 @@ impl Upstream {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         match self {
             Upstream::Local(c) => c.call(method, params),
+            Upstream::Android(a) => host::dispatch(a, method, &params),
             Upstream::Ssh { stdin, stdout, next, .. } => {
                 let id = *next;
                 *next += 1;
@@ -63,6 +68,7 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 fn tools() -> Vec<Value> {
     let id = json!({ "type": "integer", "description": "element id from the last tree call" });
     let win = json!({ "type": "string", "description": "part of the window title" });
+    let app = json!({ "type": "string", "description": "app name passed to sshdesk_probe::Probe::start(app)" });
     vec![
         tool("windows", "List top-level windows (title, pid, size).", json!({}), &[]),
         tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Ids stay valid until the next tree call.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[]),
@@ -73,14 +79,18 @@ fn tools() -> Vec<Value> {
         tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" } }), &["id"]),
         tool("select", "Select a list or tab item.", json!({ "id": id }), &["id"]),
         tool("focus", "Move keyboard focus to an element.", json!({ "id": id }), &["id"]),
-        tool("click", "Mouse click at an element's center or at screen x/y. Needs an active (not disconnected) desktop; prefer invoke.", json!({ "id": id, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[]),
+        tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[]),
         tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id }), &["text"]),
-        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\".", json!({ "keys": { "type": "string" } }), &["keys"]),
-        tool("shot", "Screenshot of a window or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id }), &[]),
-        tool("launch", "Start a program in the desktop session; returns its pid.", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"]),
+        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" } }), &["keys"]),
+        tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id }), &[]),
+        tool("launch", "Start a program in the desktop session (or Android package with --adb).", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"]),
         tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"]),
-        tool("proc", "CPU %, memory and GPU use (engines %, dedicated/shared video memory) of a process and all its children, sampled over sample_ms.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"]),
+        tool("proc", "CPU %, memory and GPU use of a process and all its children.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"]),
         tool("gpu", "Graphics adapters on the machine.", json!({}), &[]),
+        tool("probe_metrics", "Read live FPS, p50/p95/p99 frame time, dropped frames, and input-to-frame latency from an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_state", "Read structured app state published by an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_action", "Invoke a named semantic action registered in an app embedding `sshdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"]),
     ]
 }
 
@@ -98,7 +108,7 @@ fn text_result(method: &str, v: &Value) -> String {
     }
 }
 
-pub fn run(ssh: Option<String>, remote_bin: String) -> Result<()> {
+pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>) -> Result<()> {
     let mut up: Option<Upstream> = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -111,14 +121,14 @@ pub fn run(ssh: Option<String>, remote_bin: String) -> Result<()> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let Some(id) = msg.get("id").cloned() else { continue }; // notifications need no reply
+        let Some(id) = msg.get("id").cloned() else { continue };
         let method = msg["method"].as_str().unwrap_or_default();
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "sshdesk", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Drive desktop apps with text: call tree to see a window, act on [id]s with invoke/set_value/toggle, re-run tree to check the result. Use proc for CPU/memory/GPU numbers and shot only for visual checks.",
+                "instructions": "Drive native apps with text: call tree to see elements, act on [id]s with invoke/set_value/toggle/click, re-run tree to verify. Use probe_metrics/proc for performance numbers and shot only for visual checks.",
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -131,7 +141,7 @@ pub fn run(ssh: Option<String>, remote_bin: String) -> Result<()> {
                 }
                 let r = (|| -> Result<Value> {
                     if up.is_none() {
-                        up = Some(Upstream::open(ssh.as_deref(), &remote_bin)?);
+                        up = Some(Upstream::open(ssh.as_deref(), &remote_bin, adb.clone())?);
                     }
                     up.as_mut().unwrap().call(&host_method, args)
                 })();
@@ -142,7 +152,6 @@ pub fn run(ssh: Option<String>, remote_bin: String) -> Result<()> {
                     ] }),
                     Ok(v) => json!({ "content": [{ "type": "text", "text": text_result(&name, &v) }] }),
                     Err(e) => {
-                        // a broken connection is re-opened on the next call
                         up = None;
                         json!({ "content": [{ "type": "text", "text": format!("error: {e:#}") }], "isError": true })
                     }

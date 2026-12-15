@@ -9,11 +9,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 interprocess = "2.4"
 getrandom = "0.3"
+sshdesk-probe = { path = "../sshdesk-probe" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = "0.30"
@@ -22,7 +24,6 @@ zbus = "5.19"
 pollster = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-base64 = "0.22"
 uiautomation = "0.26"
 png = "0.18"
 windows = { version = "0.101", features = [
