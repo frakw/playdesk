@@ -23,11 +23,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check Python scripts syntax
         run: |
-          python3 -m py_compile crates/sshdesk-hub/assets/mac-worker.py
+          python3 -m py_compile crates/playdesk-hub/assets/mac-worker.py
           python3 -m py_compile lab/android/ui.py
       - name: Check shell scripts syntax
         run: |
-          bash -n crates/sshdesk-hub/assets/install-mac.sh
+          bash -n crates/playdesk-hub/assets/install-mac.sh
           sh -n lab/linux/run.sh
           sh -n lab/android/setup.sh
           sh -n lab/android/emu.sh
@@ -38,8 +38,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check & test sshdesk + sshdesk-probe on Windows
-        run: cargo test -p sshdesk -p sshdesk-probe
+      - name: Check & test playdesk + playdesk-probe on Windows
+        run: cargo test -p playdesk -p playdesk-probe
 
   macos:
     runs-on: macos-latest
@@ -47,5 +47,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check & test sshdesk + sshdesk-probe on macOS
-        run: cargo test -p sshdesk -p sshdesk-probe
+      - name: Check & test playdesk + playdesk-probe on macOS
+        run: cargo test -p playdesk -p playdesk-probe

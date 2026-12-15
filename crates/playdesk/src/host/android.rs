@@ -1,5 +1,5 @@
 //! Android driver over `adb`: exposes the exact same `Platform` protocol as Windows/Linux/macOS
-//! so `sshdesk --adb`, `sshdesk host --adb`, and `sshdesk mcp --adb` share one unified interface.
+//! so `playdesk --adb`, `playdesk host --adb`, and `playdesk mcp --adb` share one unified interface.
 
 use crate::host::Platform;
 use crate::proto::Node;
@@ -61,8 +61,8 @@ impl Android {
     fn dump_tree(&mut self, max_nodes: usize, include_all: bool) -> Result<(Vec<Node>, bool)> {
         let mut xml = String::new();
         for _ in 0..3 {
-            let _ = self.adb_text(&["shell", "uiautomator", "dump", "/sdcard/sshdesk_ui.xml"]);
-            if let Ok(raw) = self.adb_text(&["shell", "cat", "/sdcard/sshdesk_ui.xml"])
+            let _ = self.adb_text(&["shell", "uiautomator", "dump", "/sdcard/playdesk_ui.xml"]);
+            if let Ok(raw) = self.adb_text(&["shell", "cat", "/sdcard/playdesk_ui.xml"])
                 && raw.contains("<node ")
             {
                 xml = raw;

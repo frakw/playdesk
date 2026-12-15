@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-sshdesk-hub macOS / iOS Worker (reverse-connecting client)
+playdesk-hub macOS / iOS Worker (reverse-connecting client)
 
 Zero external dependencies (Python 3 stdlib only):
-- Connects outward to sshdesk-hub with Bearer token auth (no open ports needed on the Mac)
+- Connects outward to playdesk-hub with Bearer token auth (no open ports needed on the Mac)
 - Reports live telemetry: CPU load, RAM, disk, battery, Xcode, Rust, iOS Simulators, codesign certs
 - Enforces a strict task allowlist: mac-check, macos, ios-sim, ios-ipa
 - Executes repository build scripts (scripts/macos.sh, scripts/ios-sim.sh, scripts/ios-ipa.sh)
-  and uploads artifacts/screenshots from $SSHDESK_OUT_DIR back to the hub.
+  and uploads artifacts/screenshots from $PLAYDESK_OUT_DIR back to the hub.
 """
 
 import argparse
@@ -28,8 +28,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-WORK_ROOT = Path.home() / ".local" / "share" / "sshdesk-mac-worker"
-CONF_ENV = Path.home() / ".config" / "sshdesk-mac-worker" / "env"
+WORK_ROOT = Path.home() / ".local" / "share" / "playdesk-mac-worker"
+CONF_ENV = Path.home() / ".config" / "playdesk-mac-worker" / "env"
 ALLOWED_TARGETS = ["mac-check", "macos", "ios-sim", "ios-ipa"]
 
 
@@ -315,13 +315,13 @@ def handle_script_target(hub: HubClient, job_id: str, env, target: str):
             return 1, "Full Xcode not configured"
 
     script_map = {
-        "macos": env.get("SSHDESK_MACOS_SCRIPT", "scripts/macos.sh"),
-        "ios-sim": env.get("SSHDESK_IOS_SIM_SCRIPT", "scripts/ios-sim.sh"),
-        "ios-ipa": env.get("SSHDESK_IOS_IPA_SCRIPT", "scripts/ios-ipa.sh"),
+        "macos": env.get("PLAYDESK_MACOS_SCRIPT", "scripts/macos.sh"),
+        "ios-sim": env.get("PLAYDESK_IOS_SIM_SCRIPT", "scripts/ios-sim.sh"),
+        "ios-ipa": env.get("PLAYDESK_IOS_IPA_SCRIPT", "scripts/ios-ipa.sh"),
     }
     rel_script = script_map[target]
 
-    with tempfile.TemporaryDirectory(prefix=f"sshdesk-{target}-") as td:
+    with tempfile.TemporaryDirectory(prefix=f"playdesk-{target}-") as td:
         tmp = Path(td)
         src = hub.download_source(tmp, lambda m: hub.log(job_id, m, summary="Downloading source..."))
         out_dir = tmp / "out"
@@ -330,7 +330,7 @@ def handle_script_target(hub: HubClient, job_id: str, env, target: str):
         cache_target = WORK_ROOT / ("target-ios" if target.startswith("ios") else "target-macos")
         cache_target.mkdir(parents=True, exist_ok=True)
         env["CARGO_TARGET_DIR"] = str(cache_target)
-        env["SSHDESK_OUT_DIR"] = str(out_dir)
+        env["PLAYDESK_OUT_DIR"] = str(out_dir)
         env["IOS_OUT_DIR"] = str(out_dir)
 
         script_path = src / rel_script
@@ -361,8 +361,8 @@ def handle_script_target(hub: HubClient, job_id: str, env, target: str):
         if not bins:
             return 1, "No release binary found"
         bin_path = sorted(bins, key=lambda p: p.stat().st_mtime, reverse=True)[0]
-        app_name = env.get("SSHDESK_APP_NAME", bin_path.name)
-        bundle_id = env.get("SSHDESK_BUNDLE_ID", f"io.github.sshdesk.{bin_path.name}")
+        app_name = env.get("PLAYDESK_APP_NAME", bin_path.name)
+        bundle_id = env.get("PLAYDESK_BUNDLE_ID", f"io.github.playdesk.{bin_path.name}")
 
         dmg_stage = tmp / "dmg-stage"
         dmg_stage.mkdir(parents=True, exist_ok=True)
@@ -405,9 +405,9 @@ def handle_script_target(hub: HubClient, job_id: str, env, target: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="sshdesk-hub macOS / iOS Worker")
-    ap.add_argument("--hub", required=True, help="sshdesk-hub URL, e.g. http://192.168.1.100:8080")
-    ap.add_argument("--token", required=True, help="Bearer token from sshdesk-hub")
+    ap = argparse.ArgumentParser(description="playdesk-hub macOS / iOS Worker")
+    ap.add_argument("--hub", required=True, help="playdesk-hub URL, e.g. http://192.168.1.100:8080")
+    ap.add_argument("--token", required=True, help="Bearer token from playdesk-hub")
     ap.add_argument("--name", default="Mac Worker", help="Display name on the dashboard")
     ap.add_argument("--id", default=f"mac-{socket.gethostname().split('.')[0].lower()}", help="Unique Worker ID")
     args = ap.parse_args()
@@ -446,7 +446,7 @@ def main():
             time.sleep(5)
 
     threading.Thread(target=heartbeat_loop, daemon=True).start()
-    print(f"[sshdesk-mac-worker] Connected to {args.hub} as {args.name} ({args.id})", flush=True)
+    print(f"[playdesk-mac-worker] Connected to {args.hub} as {args.name} ({args.id})", flush=True)
 
     while True:
         try:

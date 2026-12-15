@@ -1,5 +1,5 @@
-# Example configuration for sshdesk-hub.
-# Copy to `sshdesk-hub.toml` (or pass via `SSHDESK_HUB_CONFIG=/path/to/config.toml`).
+# Example configuration for playdesk-hub.
+# Copy to `playdesk-hub.toml` (or pass via `PLAYDESK_HUB_CONFIG=/path/to/config.toml`).
 # All fields are optional; sensible defaults are used when omitted.
 
 [hub]

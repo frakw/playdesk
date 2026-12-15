@@ -1,8 +1,8 @@
-//! sshdesk-hub: cross-platform build & device-lab control plane and live SSE web dashboard.
+//! playdesk-hub: cross-platform build & device-lab control plane and live SSE web dashboard.
 //!
-//! Configuration is loaded from `sshdesk-hub.toml` (or `SSHDESK_HUB_CONFIG`), with
-//! environment overrides (`SSHDESK_HUB_BIND`, `SSHDESK_HUB_DATA`, `SSHDESK_HUB_REPO`,
-//! `SSHDESK_HUB_SCRIPTS`, `SSHDESK_HUB_PROJECT`) and sensible built-in defaults.
+//! Configuration is loaded from `playdesk-hub.toml` (or `PLAYDESK_HUB_CONFIG`), with
+//! environment overrides (`PLAYDESK_HUB_BIND`, `PLAYDESK_HUB_DATA`, `PLAYDESK_HUB_REPO`,
+//! `PLAYDESK_HUB_SCRIPTS`, `PLAYDESK_HUB_PROJECT`) and sensible built-in defaults.
 
 use axum::{
     Json, Router,
@@ -140,8 +140,8 @@ fn default_targets() -> Vec<TargetSpec> {
 fn load_config(path: Option<&FsPath>) -> HubConfigFile {
     let candidate = path
         .map(PathBuf::from)
-        .or_else(|| std::env::var("SSHDESK_HUB_CONFIG").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("sshdesk-hub.toml"));
+        .or_else(|| std::env::var("PLAYDESK_HUB_CONFIG").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("playdesk-hub.toml"));
     if let Ok(raw) = std::fs::read_to_string(&candidate) {
         match toml::from_str::<HubConfigFile>(&raw) {
             Ok(cfg) => return cfg,
@@ -434,7 +434,7 @@ fn sanitize_filename(name: &str) -> String {
 async fn collect_local_telemetry(repo_dir: &FsPath, data_dir: &FsPath) -> LocalTelemetry {
     let hostname = tokio::fs::read_to_string("/etc/hostname")
         .await
-        .unwrap_or_else(|_| "sshdesk-hub".into())
+        .unwrap_or_else(|_| "playdesk-hub".into())
         .trim()
         .to_string();
 
@@ -1228,26 +1228,26 @@ async fn local_runner_loop(state: Arc<HubState>) {
 #[tokio::main]
 async fn main() {
     let cfg = load_config(None);
-    let project_name = std::env::var("SSHDESK_HUB_PROJECT")
+    let project_name = std::env::var("PLAYDESK_HUB_PROJECT")
         .ok()
         .or(cfg.hub.project_name)
-        .unwrap_or_else(|| "sshdesk".into());
-    let bind = std::env::var("SSHDESK_HUB_BIND")
+        .unwrap_or_else(|| "playdesk".into());
+    let bind = std::env::var("PLAYDESK_HUB_BIND")
         .ok()
         .or(cfg.hub.bind)
         .unwrap_or_else(|| "0.0.0.0:8080".into());
     let port: u16 = bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(8080);
-    let data_dir = std::env::var("SSHDESK_HUB_DATA")
+    let data_dir = std::env::var("PLAYDESK_HUB_DATA")
         .ok()
         .map(PathBuf::from)
         .or(cfg.hub.data_dir)
         .unwrap_or_else(|| PathBuf::from("./data"));
-    let repo_dir = std::env::var("SSHDESK_HUB_REPO")
+    let repo_dir = std::env::var("PLAYDESK_HUB_REPO")
         .ok()
         .map(PathBuf::from)
         .or(cfg.hub.repo_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let scripts_dir = std::env::var("SSHDESK_HUB_SCRIPTS")
+    let scripts_dir = std::env::var("PLAYDESK_HUB_SCRIPTS")
         .ok()
         .map(PathBuf::from)
         .or(cfg.hub.scripts_dir)
@@ -1341,9 +1341,9 @@ async fn main() {
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind sshdesk-hub");
-    println!("sshdesk-hub listening on http://{bind}");
-    axum::serve(listener, app).await.expect("serve sshdesk-hub");
+    let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind playdesk-hub");
+    println!("playdesk-hub listening on http://{bind}");
+    axum::serve(listener, app).await.expect("serve playdesk-hub");
 }
 
 #[cfg(test)]
@@ -1370,7 +1370,7 @@ mod tests {
 
     #[test]
     fn toml_config_parses_example_file() {
-        let raw = include_str!("../sshdesk-hub.example.toml");
+        let raw = include_str!("../playdesk-hub.example.toml");
         let cfg: HubConfigFile = toml::from_str(raw).expect("valid example config");
         assert_eq!(cfg.hub.project_name.as_deref(), Some("My App"));
         assert!(!cfg.targets.is_empty());

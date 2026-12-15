@@ -1,5 +1,5 @@
 #!/bin/sh
-# sshdesk lab: Android emulator in ~/android (no system changes)
+# playdesk lab: Android emulator in ~/android (no system changes)
 set -e
 mkdir -p ~/android/dl
 cd ~/android

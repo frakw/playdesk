@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# sshdesk-hub macOS Worker one-command installer and launcher
+# playdesk-hub macOS Worker one-command installer and launcher
 set -euo pipefail
 
 HUB_URL="__HUB_URL__"
 HUB_TOKEN="__HUB_TOKEN__"
 WORKER_NAME="${WORKER_NAME:-Mac Worker}"
-INSTALL_DIR="$HOME/.local/share/sshdesk-mac-worker"
-CONF_DIR="$HOME/.config/sshdesk-mac-worker"
-PLIST="$HOME/Library/LaunchAgents/io.github.frakw.sshdesk-mac-worker.plist"
+INSTALL_DIR="$HOME/.local/share/playdesk-mac-worker"
+CONF_DIR="$HOME/.config/playdesk-mac-worker"
+PLIST="$HOME/Library/LaunchAgents/io.github.frakw.playdesk-mac-worker.plist"
 
 mkdir -p "$INSTALL_DIR" "$CONF_DIR"
 chmod 700 "$CONF_DIR"
@@ -23,9 +23,9 @@ if [ ! -f "$CONF_DIR/env" ]; then
 # APPLE_TEAM_ID=XXXXXXXXXX
 # IOS_SIGN_IDENTITY=
 # IOS_MOBILEPROVISION=
-# SSHDESK_MACOS_SCRIPT=scripts/macos.sh
-# SSHDESK_IOS_SIM_SCRIPT=scripts/ios-sim.sh
-# SSHDESK_IOS_IPA_SCRIPT=scripts/ios-ipa.sh
+# PLAYDESK_MACOS_SCRIPT=scripts/macos.sh
+# PLAYDESK_IOS_SIM_SCRIPT=scripts/ios-sim.sh
+# PLAYDESK_IOS_IPA_SCRIPT=scripts/ios-ipa.sh
 EOF
   chmod 600 "$CONF_DIR/env"
 fi
@@ -38,7 +38,7 @@ if [ "${1:-}" = "--daemon" ] || [ "${INSTALL_DAEMON:-0}" = "1" ]; then
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>io.github.frakw.sshdesk-mac-worker</string>
+  <key>Label</key><string>io.github.frakw.playdesk-mac-worker</string>
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>

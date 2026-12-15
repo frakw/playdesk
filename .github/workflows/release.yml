@@ -19,24 +19,24 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            pkg: sshdesk
-            bin: sshdesk
-            asset: sshdesk-linux-x86_64.tar.gz
+            pkg: playdesk
+            bin: playdesk
+            asset: playdesk-linux-x86_64.tar.gz
             archive: tar
           - os: ubuntu-latest
-            pkg: sshdesk-hub
-            bin: sshdesk-hub
-            asset: sshdesk-hub-linux-x86_64.tar.gz
+            pkg: playdesk-hub
+            bin: playdesk-hub
+            asset: playdesk-hub-linux-x86_64.tar.gz
             archive: tar
           - os: macos-14
-            pkg: sshdesk
-            bin: sshdesk
-            asset: sshdesk-macos-arm64.tar.gz
+            pkg: playdesk
+            bin: playdesk
+            asset: playdesk-macos-arm64.tar.gz
             archive: tar
           - os: windows-latest
-            pkg: sshdesk
-            bin: sshdesk.exe
-            asset: sshdesk-windows-x86_64.zip
+            pkg: playdesk
+            bin: playdesk.exe
+            asset: playdesk-windows-x86_64.zip
             archive: zip
 
     runs-on: ${{ matrix.os }}

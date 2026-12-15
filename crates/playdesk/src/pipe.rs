@@ -15,7 +15,7 @@ pub fn user_name() -> String {
 }
 
 pub fn pipe_name() -> Result<Name<'static>> {
-    let n = format!("sshdesk-{}", user_name().to_lowercase());
+    let n = format!("playdesk-{}", user_name().to_lowercase());
     Ok(n.to_ns_name::<GenericNamespaced>()?.into_owned())
 }
 
@@ -25,7 +25,7 @@ fn state_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("sshdesk")
+    base.join("playdesk")
 }
 
 pub fn token_path() -> PathBuf {
@@ -50,7 +50,7 @@ pub fn new_token() -> Result<String> {
 
 pub fn read_token() -> Result<String> {
     let p = token_path();
-    Ok(std::fs::read_to_string(&p).with_context(|| format!("no host token at {} (is `sshdesk host` running?)", p.display()))?.trim().to_string())
+    Ok(std::fs::read_to_string(&p).with_context(|| format!("no host token at {} (is `playdesk host` running?)", p.display()))?.trim().to_string())
 }
 
 /// A connection from a client to the host.
@@ -61,7 +61,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect() -> Result<Client> {
-        let s = Stream::connect(pipe_name()?).context("cannot reach the sshdesk host (start it in the desktop session: `sshdesk install`)")?;
+        let s = Stream::connect(pipe_name()?).context("cannot reach the playdesk host (start it in the desktop session: `playdesk install`)")?;
         let mut c = Client { reader: BufReader::new(s), next_id: 1 };
         c.call("hello", serde_json::json!({ "token": read_token()? }))?;
         Ok(c)

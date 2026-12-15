@@ -53,14 +53,14 @@ fn platform(adb_serial: Option<Option<String>>) -> Result<Box<dyn Platform>> {
     }
 }
 
-/// Dispatch request to either the in-app `sshdesk-probe` IPC bridge or the OS `Platform`.
+/// Dispatch request to either the in-app `playdesk-probe` IPC bridge or the OS `Platform`.
 pub fn dispatch(plat: &mut dyn Platform, method: &str, params: &Value) -> Result<Value> {
     if let Some(probe_op) = method.strip_prefix("probe_") {
         let app = params
             .get("app")
             .and_then(Value::as_str)
             .context("missing `app` parameter for probe query")?;
-        return sshdesk_probe::query_probe(app, probe_op, params.clone());
+        return playdesk_probe::query_probe(app, probe_op, params.clone());
     }
     plat.handle(method, params)
 }
@@ -74,7 +74,7 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     let token = pipe::new_token()?;
     let mut plat = platform(adb_serial)?;
     let listener = ListenerOptions::new().name(pipe::pipe_name()?).create_sync()?;
-    eprintln!("sshdesk host: listening for {}", pipe::user_name());
+    eprintln!("playdesk host: listening for {}", pipe::user_name());
     for conn in listener.incoming() {
         let conn = match conn {
             Ok(c) => c,

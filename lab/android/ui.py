@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sshdesk lab: text-first Android driver prototype (to be folded into sshdesk's Android host).
+"""playdesk lab: text-first Android driver prototype (to be folded into playdesk's Android host).
   ui.py tree                    list on-screen elements (class, text or description, clickable, bounds)
   ui.py tap TEXT [--contains]   tap the element whose text or description matches
   ui.py tapclass CLASS N        tap the Nth element of a class (from 0)

@@ -203,7 +203,7 @@ $.CGEventPost($.kCGHIDEventTap, up);"#
                 Ok(json!({ "ok": format!("key {keys}") }))
             }
             "shot" => {
-                let tmp = std::env::temp_dir().join(format!("sshdesk-shot-{}.png", std::process::id()));
+                let tmp = std::env::temp_dir().join(format!("playdesk-shot-{}.png", std::process::id()));
                 let out_path = p.get("path").and_then(Value::as_str).map(std::path::PathBuf::from).unwrap_or_else(|| tmp.clone());
                 let mut cmd = Command::new("screencapture");
                 cmd.arg("-x");

@@ -1,6 +1,6 @@
-//! `sshdesk mcp [--ssh HOST | --adb]`: a Model Context Protocol server on stdio.
+//! `playdesk mcp [--ssh HOST | --adb]`: a Model Context Protocol server on stdio.
 //!
-//! Each tool maps to one host method (or an in-app `sshdesk-probe` query).
+//! Each tool maps to one host method (or an in-app `playdesk-probe` query).
 //! Supports local desktop hosts, remote hosts over SSH (`--ssh`), and Android devices (`--adb`).
 
 use crate::host::{self, android::Android};
@@ -49,7 +49,7 @@ impl Upstream {
                 stdin.flush()?;
                 let mut line = String::new();
                 if stdout.read_line(&mut line)? == 0 {
-                    bail!("ssh bridge closed (is `sshdesk host` running in the desktop session?)");
+                    bail!("ssh bridge closed (is `playdesk host` running in the desktop session?)");
                 }
                 let r: proto::Response = serde_json::from_str(&line)?;
                 match (r.result, r.error) {
@@ -68,7 +68,7 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 fn tools() -> Vec<Value> {
     let id = json!({ "type": "integer", "description": "element id from the last tree call" });
     let win = json!({ "type": "string", "description": "part of the window title" });
-    let app = json!({ "type": "string", "description": "app name passed to sshdesk_probe::Probe::start(app)" });
+    let app = json!({ "type": "string", "description": "app name passed to playdesk_probe::Probe::start(app)" });
     vec![
         tool("windows", "List top-level windows (title, pid, size).", json!({}), &[]),
         tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Ids stay valid until the next tree call.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[]),
@@ -87,10 +87,10 @@ fn tools() -> Vec<Value> {
         tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"]),
         tool("proc", "CPU %, memory and GPU use of a process and all its children.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"]),
         tool("gpu", "Graphics adapters on the machine.", json!({}), &[]),
-        tool("probe_metrics", "Read live FPS, p50/p95/p99 frame time, dropped frames, and input-to-frame latency from an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_state", "Read structured app state published by an app embedding `sshdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_action", "Invoke a named semantic action registered in an app embedding `sshdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"]),
+        tool("probe_metrics", "Read live FPS, p50/p95/p99 frame time, dropped frames, and input-to-frame latency from an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_state", "Read structured app state published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
+        tool("probe_action", "Invoke a named semantic action registered in an app embedding `playdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"]),
     ]
 }
 
@@ -127,7 +127,7 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
             "initialize" => Ok(json!({
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "sshdesk", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "playdesk", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Drive native apps with text: call tree to see elements, act on [id]s with invoke/set_value/toggle/click, re-run tree to verify. Use probe_metrics/proc for performance numbers and shot only for visual checks.",
             })),
             "ping" => Ok(json!({})),

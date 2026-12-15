@@ -1,16 +1,16 @@
-//! Minimal example showing how a GPUI or native Rust app embeds `sshdesk-probe`
+//! Minimal example showing how a GPUI or native Rust app embeds `playdesk-probe`
 //! so an AI agent can read real frame timing, semantic nodes, and trigger named actions.
 //!
 //! Run in one terminal:
-//!   cargo run -p sshdesk-probe --example demo_app
+//!   cargo run -p playdesk-probe --example demo_app
 //!
 //! Query from another terminal:
-//!   sshdesk metrics --app demo
-//!   sshdesk app --app demo tree
-//!   sshdesk app --app demo action navigate --args '{"route":"/settings"}'
+//!   playdesk metrics --app demo
+//!   playdesk app --app demo tree
+//!   playdesk app --app demo action navigate --args '{"route":"/settings"}'
 
 use serde_json::json;
-use sshdesk_probe::{Probe, ProbeNode};
+use playdesk_probe::{Probe, ProbeNode};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,8 +51,8 @@ fn main() -> anyhow::Result<()> {
         Ok(json!({ "ok": true, "route": next }))
     });
 
-    println!("sshdesk-probe listening on {}", probe.endpoint());
-    println!("Try: sshdesk metrics --app demo");
+    println!("playdesk-probe listening on {}", probe.endpoint());
+    println!("Try: playdesk metrics --app demo");
 
     // Simulate a 60 FPS render loop (10 seconds)
     for i in 0..600 {

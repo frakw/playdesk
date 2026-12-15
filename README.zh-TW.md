@@ -1,88 +1,66 @@
-# sshdesk
+# playdesk
 
-[English](README.md)
+[官方網站 (playdesk.frakw.work)](https://playdesk.frakw.work) · [English](README.md)
 
-**讓 AI 代理透過純 SSH 或 ADB、以「結構化文字優先」而非盲猜截圖的方式，統一驅動與量測 Windows、Linux、macOS 與 Android 原生 App，並內建跨平台建置與並排效能對比控制台（`sshdesk-hub`）。**
+**給原生 App 用的 Playwright — 讓 AI 代理透過純 SSH 或 ADB，以「結構化文字優先」而非盲猜截圖的方式，統一驅動、量測並驗證 Windows、Linux、macOS 與 Android 原生應用。**
 
-[![CI](https://github.com/frakw/sshdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/sshdesk/actions/workflows/ci.yml)
-[![Release](https://github.com/frakw/sshdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/sshdesk/releases)
+[![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
+[![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-> 目前狀態：早期原型（`0.1.x`），介面與協定仍可能演進。
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="Playdesk 驅動 Windows、Android 與即時 FPS 探針示範" width="900">
+</p>
+
+---
+
+## 實機量測數據對比（Playdesk v0.1.0 Release）
+
+於 Linux (`x86_64`) 與無螢幕斷線狀態的 Windows (`x86_64`) 主機以 stripped LTO Release 實測：
+
+| 比較項目 | Playdesk（文字優先 + 內嵌探針） | 傳統截圖式 Computer-Use |
+| :--- | :--- | :--- |
+| **讀取介面狀態延遲** | **5.5 ms** 中位數 / **7.0 ms** p95（Probe）· **558 ms**（Win UIA） | 1,500–4,000 ms（PNG 截圖 + VLM 推論） |
+| **每步消耗 LLM Token** | **~52 tokens**（209 B Probe）· **~92 tokens**（368 B Win UIA） | ~1,100–2,000+ 視覺 tokens（140 KB–1.2 MB PNG） |
+| **操作元件定位** | **5.4 ms** 中位數（32 B / ~8 tokens）· 語意 ID 精準觸發 | 盲猜像素座標（易受 DPI / 視窗縮放影響） |
+| **無頭 / 鎖定桌面執行** | **完全支援**（實測斷線 Windows、Xvfb、KVM Android 皆正常） | 鎖定或斷線桌面截圖為 0 B 直接失效 |
+| **幀率與效能遙測** | **5.0 ms** 中位數（123 B / ~30 tokens：FPS、p50/p95/p99、掉幀） | 無法從截圖取得真實幀時間與記憶體 |
+| **執行檔大小與開埠數** | **3.7 MB** CLI / **2.4 MB** Hub · 桌面主機 **0 個對外網路埠** | 龐大執行環境 ＋ 需開 VNC / RDP / HTTP 埠 |
 
 ---
 
 ## 核心模組
 
-1. **`crates/sshdesk`（統一全平台 CLI / Host / Bridge / MCP Server）**
-   - **四大平台一套指令**：Windows（UI Automation + DXGI/PDH）、Linux（AT-SPI + X11 截圖/輸入 + `/proc`）、macOS（Accessibility + `screencapture`）、Android（原生 `--adb` + `uiautomator`）。
-   - 支援全域 `--ssh <host>` 與 `--adb`，以及標準 stdio MCP Server（`sshdesk mcp --ssh <host>` / `sshdesk mcp --adb`）。
-   - 零開埠安全設計：`host` 只聽本機 per-user pipe/socket，遠端存取完全走既有的 SSH 權限。
-
-2. **`crates/sshdesk-probe`（App 內嵌效能遙測與語意驅動庫）**
-   - 專為自繪 GPU 框架（GPUI、egui、Skia 等無障礙樹較不完整的原生 App）設計。
-   - 在開發版掛載 `Probe::start("app")` 即可即時量測真實 `FPS`、`p50/p95/p99` 幀耗時、掉幀數、輸入到畫面延遲，並暴露自訂語意節點與具名動作（CLI 透過 `sshdesk metrics` / `sshdesk app`，MCP 透過 `probe_metrics` / `probe_tree` / `probe_action`）。
-
-3. **`crates/sshdesk-hub`（全平台建置矩陣與並排視覺／效能對比控制台）**
-   - 支援 `sshdesk-hub.toml` 設定檔、SSE 即時日誌、反向連線 macOS / Windows 遠端 Worker、**一鍵全平台建置（Run All Online Platforms）**，以及 **Side-by-Side Comparison** 並排對比各平台截圖、FPS/p95/記憶體與無障礙樹快照。
-
-4. **`lab/`（無頭測試實驗室）**
-   - `lab/linux`（Xvfb + D-Bus + AT-SPI 容器）與 `lab/android`（無頭 KVM Android 模擬器腳本）。
+1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`3.7 MB`），整合 Windows UIA、Linux AT-SPI + X11、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
+2. **`crates/playdesk-probe`**：專為 GPUI / egui / Skia 等自繪 GPU 框架打造的內嵌效能與語意探針，即時輸出 `FPS`、`p50/p95/p99`、輸入延遲、自訂語意樹與具名動作。
+3. **`crates/playdesk-hub`**：TOML 設定驅動的 Rust (`axum`) 網頁控制台（`2.4 MB`），提供 SSE 即時日誌、反向連線 macOS / Windows 建置機、一鍵全平台建置與 **Side-by-Side Comparison** 並排對比。
+4. **`lab/`**：無頭 Linux（Xvfb + AT-SPI）容器與 KVM Android 模擬器腳本。
 
 ---
 
 ## 快速上手
 
-### 1. 下載預編譯執行檔或從原始碼編譯
-
-可從 [GitHub Releases](https://github.com/frakw/sshdesk/releases) 直接下載 Linux / Windows / macOS（Apple Silicon）預編譯版，或自行編譯（Rust 1.90+）：
-
 ```bash
-git clone https://github.com/frakw/sshdesk.git
-cd sshdesk
+# 1. 從 GitHub Releases 下載預編譯執行檔，或自行編譯（Rust 1.90+）：
+git clone https://github.com/frakw/playdesk.git && cd playdesk
 cargo build --release --workspace
+
+# 2. 遠端操控桌面或 Android：
+playdesk --ssh my-win-box tree --window "Demo"
+playdesk --ssh my-win-box invoke 9
+playdesk --adb tree
+
+# 3. 體驗 App 內嵌 FPS 探針：
+cargo run -p playdesk-probe --example demo_app
+playdesk metrics --app demo
+
+# 4. 啟動 6 平台建置與並排對比網頁控制台：
+cp crates/playdesk-hub/playdesk-hub.example.toml playdesk-hub.toml
+PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 ```
-
-### 2. 用同一套指令操控遠端桌面或 Android
-
-```bash
-# 在目標桌面主機啟動 host
-sshdesk host
-
-# 透過 SSH 操控遠端 Windows / Linux / macOS
-sshdesk --ssh my-box windows
-sshdesk --ssh my-box tree --window "Notes"
-sshdesk --ssh my-box invoke 4
-sshdesk --ssh my-box shot --out shot.png
-
-# 直接透過 ADB 操控 Android 模擬器或實機
-sshdesk --adb tree
-sshdesk --adb click 2
-sshdesk --adb shot --out android.png
-```
-
-### 3. 體驗 `sshdesk-probe`（自繪 App 幀率與語意探針）
-
-```bash
-cargo run -p sshdesk-probe --example demo_app
-# 在另一個終端機查詢：
-sshdesk metrics --app demo
-sshdesk app --app demo tree
-sshdesk app --app demo action --name navigate --args '{"route":"/settings"}'
-```
-
-### 4. 啟動 `sshdesk-hub` 網頁控制台
-
-```bash
-cp crates/sshdesk-hub/sshdesk-hub.example.toml sshdesk-hub.toml
-SSHDESK_HUB_CONFIG=sshdesk-hub.toml ./target/release/sshdesk-hub
-```
-
-開啟 `http://<中控機IP>:8080`，點右上角 **+ Pair Remote Worker** 連接 macOS / Windows 建置機，並使用 **▶ Run All Online Platforms** 與 **Side-by-Side Comparison** 分頁並排比對各平台結果。
 
 ---
 
 ## 安全性與授權
 
-- 請先閱讀 [SECURITY.md](SECURITY.md) 與 [CONTRIBUTING.md](CONTRIBUTING.md)。
-- 採雙授權：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。
+詳見 [SECURITY.md](SECURITY.md) 與 [CONTRIBUTING.md](CONTRIBUTING.md)。雙授權：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

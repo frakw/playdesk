@@ -1,10 +1,10 @@
-//! `sshdesk-probe`: lightweight in-app telemetry and semantic driver for `sshdesk`.
+//! `playdesk-probe`: lightweight in-app telemetry and semantic driver for `playdesk`.
 //!
 //! Embed this crate in development builds of self-drawn GPU apps (such as GPUI, egui,
 //! Skia, or game engines) where OS accessibility trees may be incomplete or lack
 //! frame-timing metrics.
 //!
-//! The probe listens **only** on a per-user local IPC socket/pipe (`sshdesk-probe-<app>`)
+//! The probe listens **only** on a per-user local IPC socket/pipe (`playdesk-probe-<app>`)
 //! and exposes:
 //! - Real-time frame timing (`fps`, `p50_ms`, `p95_ms`, `p99_ms`, `dropped` frames)
 //! - Input-to-frame latency (`p50_ms`, `p95_ms`)
@@ -138,7 +138,7 @@ impl Probe {
         }
 
         let name = probe_socket_name(&app)?;
-        let listener = ListenerOptions::new().name(name).create_sync().context("create sshdesk-probe listener")?;
+        let listener = ListenerOptions::new().name(name).create_sync().context("create playdesk-probe listener")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -147,18 +147,18 @@ impl Probe {
 
         let bg = inner.clone();
         std::thread::Builder::new()
-            .name(format!("sshdesk-probe-{app}"))
+            .name(format!("playdesk-probe-{app}"))
             .spawn(move || {
                 for conn in listener.incoming().flatten() {
                     let _ = serve_client(conn, &bg);
                 }
             })
-            .context("spawn sshdesk-probe thread")?;
+            .context("spawn playdesk-probe thread")?;
 
         #[cfg(unix)]
         let socket_label = sock_path.display().to_string();
         #[cfg(windows)]
-        let socket_label = format!("\\\\.\\pipe\\sshdesk-probe-{app}");
+        let socket_label = format!("\\\\.\\pipe\\playdesk-probe-{app}");
 
         Ok(Self { inner, socket_label })
     }
@@ -196,7 +196,7 @@ impl Probe {
         self.inner.lock().unwrap().state.insert(key.into(), value);
     }
 
-    /// Register a named action that an agent can invoke via `sshdesk app action <name>`.
+    /// Register a named action that an agent can invoke via `playdesk app action <name>`.
     pub fn register_action<F>(&self, name: impl Into<String>, handler: F)
     where
         F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
@@ -210,11 +210,11 @@ impl Probe {
     }
 }
 
-/// Client for querying a running `sshdesk-probe` instance by app name.
+/// Client for querying a running `playdesk-probe` instance by app name.
 pub fn query_probe(app_name: &str, method: &str, params: Value) -> Result<Value> {
     let app = sanitize_app_name(app_name);
     let name = probe_socket_name(&app)?;
-    let mut stream = Stream::connect(name).with_context(|| format!("connect to sshdesk-probe for `{app}`"))?;
+    let mut stream = Stream::connect(name).with_context(|| format!("connect to playdesk-probe for `{app}`"))?;
     let req = json!({ "id": 1, "method": method, "params": params });
     writeln!(stream, "{req}")?;
     stream.flush()?;
@@ -307,13 +307,13 @@ fn probe_socket_path(app: &str) -> std::path::PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("sshdesk").join(format!("probe-{app}.sock"))
+    base.join("playdesk").join(format!("probe-{app}.sock"))
 }
 
 fn probe_socket_name(app: &str) -> Result<Name<'static>> {
     #[cfg(windows)]
     {
-        Ok(format!("sshdesk-probe-{app}").to_ns_name::<GenericNamespaced>()?)
+        Ok(format!("playdesk-probe-{app}").to_ns_name::<GenericNamespaced>()?)
     }
     #[cfg(unix)]
     {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sshdesk-hub · Cross-Platform Build &amp; Device Lab</title>
+<title>playdesk-hub · Cross-Platform Build &amp; Device Lab</title>
 <style>
   :root {
     --bg: #0c0e14;
@@ -148,7 +148,7 @@
     <div class="brand">
       <div class="logo">S</div>
       <div>
-        <h1>sshdesk-hub</h1>
+        <h1>playdesk-hub</h1>
         <div class="sub" id="git-info">Loading...</div>
       </div>
     </div>
@@ -266,8 +266,8 @@ async function fetchState() {
 function renderAll() {
   if (!STATE) return;
   const loc = STATE.local;
-  const proj = STATE.project_name || 'sshdesk';
-  document.title = `sshdesk-hub · ${proj}`;
+  const proj = STATE.project_name || 'playdesk';
+  document.title = `playdesk-hub · ${proj}`;
   document.getElementById('git-info').textContent =
     `${proj} · ${loc.git_branch} @ ${loc.git_commit}${loc.git_subject ? ' — ' + loc.git_subject : ''}`;
   document.getElementById('web-preview-btn').style.display = loc.web_preview_ready ? 'inline-flex' : 'none';

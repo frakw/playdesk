@@ -1,171 +1,143 @@
-# sshdesk
+# playdesk
 
-[繁體中文](README.zh-TW.md)
+[Website (playdesk.frakw.work)](https://playdesk.frakw.work) · [繁體中文](README.zh-TW.md)
 
-**Let an AI agent drive, inspect, measure, and verify native apps across Windows, Linux, macOS, and Android — over plain SSH or ADB, text-first instead of screenshots, with an optional cross-platform build & side-by-side device-lab control plane.**
+**Playwright for native apps — let an AI agent drive, inspect, measure, and verify Windows, Linux, macOS, and Android apps over plain SSH or ADB, text-first instead of screenshots.**
 
-[![CI](https://github.com/frakw/sshdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/sshdesk/actions/workflows/ci.yml)
-[![Release](https://github.com/frakw/sshdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/sshdesk/releases)
+[![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
+[![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-> Status: early prototype (`0.1.x`). Interfaces and protocols may evolve.
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="Playdesk driving Windows, Android, and live FPS telemetry from CLI and MCP" width="900">
+</p>
 
 ---
 
-## Why sshdesk?
+## Real-World Benchmarks (Measured on Playdesk v0.1.0)
 
-AI coding agents iterate fast on web apps because tools like Playwright expose structured DOM trees and deterministic clicks. Native desktop and mobile apps rarely have that loop: screenshot-driven "computer use" is slow, token-heavy, guesses pixel coordinates, and needs a visible screen.
+Measured directly on our Linux (`x86_64`) and disconnected Windows (`x86_64`) test hosts using stripped LTO release builds:
 
-**sshdesk** brings a unified, text-first loop across **Windows, Linux, macOS, and Android**:
+| Metric / Capability | Playdesk (Text-First + Probe) | Screenshot-Based Computer-Use |
+| --- | --- | --- |
+| **Inspect UI state latency** | **5.5 ms** median / **7.0 ms** p95 (Probe) · **558 ms** (Win UIA) | 1,500–4,000 ms (PNG capture + VLM roundtrip) |
+| **LLM context per step** | **~52 tokens** (209 B Probe) · **~92 tokens** (368 B Win UIA) | ~1,100–2,000+ vision tokens (140 KB–1.2 MB PNG) |
+| **Action / click execution** | **5.4 ms** median (32 B / ~8 tokens) · semantic IDs | Full screenshot + pixel coordinate guess (breaks on DPI) |
+| **Headless / locked desktop** | **Works** (verified on disconnected Windows, Xvfb, KVM Android) | Fails on disconnected / locked screen (0 B capture) |
+| **Live FPS & frame timing** | **5.0 ms** median (123 B / ~30 tokens: FPS, p50/p95/p99, dropped) | Cannot measure frame times or memory |
+| **Binary size & open ports** | **3.7 MB** CLI / **2.4 MB** Hub · **0 inbound ports** on host | Heavy runtime stacks + VNC/RDP/HTTP ports |
 
-```text
-$ sshdesk --ssh my-win-box tree --window "Demo"
-[1] window "Demo" 1280x800
-[4]   list "Inbox" 20 items, showing 1-9
-[7]     item "Weekly report"  selected
-[9]   button "Compose"
-[12]  edit "Search" value=""
-$ sshdesk --ssh my-win-box invoke 9
-{"ok":"invoked"}
-$ sshdesk --adb tree
-[1] button "Login" #btn_login
-[2] edittext "Username" focused
-$ sshdesk metrics --app demo
-frames: 600 in 10.0s  fps 60.0  p50 5.0ms  p95 5.0ms  p99 19.0ms  dropped 15
-input->frame: p50 8.0ms  p95 8.0ms  (30 samples)
-```
+> Vision token estimates reflect standard high-detail image tiling (~1,105–2,000 tokens for 1080p / 1280×800 screenshots).
 
 ---
 
-## Workspace Crates & Architecture
+## Architecture
 
 ```text
-  AI Agent / CLI ──▶ sshdesk (CLI / MCP stdio server)
-                       ├─ --ssh <host>  ──▶ sshdesk bridge ──local pipe──▶ sshdesk host
+  AI Agent / CLI ──▶ playdesk (CLI / MCP stdio server)
+                       ├─ --ssh <host>  ──▶ playdesk bridge ──local pipe──▶ playdesk host
                        │                                                     ├─ Windows (UI Automation + DXGI/PDH)
                        │                                                     ├─ Linux   (AT-SPI + X11 shot/input + /proc)
                        │                                                     └─ macOS   (Accessibility + screencapture)
                        ├─ --adb         ──▶ Native Android driver (uiautomator + adb input/screencap)
-                       └─ metrics / app ──▶ sshdesk-probe (in-app FPS, p95 frame time, custom UI tree, named actions)
+                       └─ metrics / app ──▶ playdesk-probe (in-app FPS, p95 frame time, custom UI tree, named actions)
 
-  sshdesk-hub (Web Control Plane · SSE Dashboard · Side-by-Side Comparison Matrix)
+  playdesk-hub (Web Control Plane · SSE Dashboard · Side-by-Side Comparison Matrix)
                        ├─ Local Linux / Docker / Android KVM runners
                        ├─ Reverse-connecting macOS Worker (.dmg, iOS Simulator + shot, .ipa)
                        └─ Reverse-connecting Windows Worker (MSVC .exe)
 ```
 
-| Component | Path | Description |
-| --- | --- | --- |
-| **`sshdesk`** | [`crates/sshdesk`](crates/sshdesk) | Unified CLI, desktop/Android `host`, SSH `bridge`, and stdio `mcp` server |
-| **`sshdesk-probe`** | [`crates/sshdesk-probe`](crates/sshdesk-probe) | Embeddable Rust crate for self-drawn GPU apps (GPUI, egui, Skia): live FPS/p95/p99 frame timing, input-to-frame latency, custom semantic nodes, and named actions |
-| **`sshdesk-hub`** | [`crates/sshdesk-hub`](crates/sshdesk-hub) | Lightweight `axum` web dashboard with SSE log streaming, 1-click Matrix Run, side-by-side platform screenshot & FPS comparison, and reverse-connecting macOS/Windows workers |
-| **`lab/linux`** | [`lab/linux`](lab/linux) | Headless Linux desktop container (`Xvfb` + `D-Bus` + `AT-SPI`) |
-| **`lab/android`** | [`lab/android`](lab/android) | Headless KVM Android emulator setup scripts |
-
----
-
-## Platform Matrix
-
-| Capability | Windows | Linux | macOS | Android (`--adb`) |
-| --- | --- | --- | --- | --- |
-| Accessibility tree & wait | UI Automation | AT-SPI | Accessibility (System Events) | `uiautomator` XML |
-| Semantic actions & input | UIA Invoke/SetValue + SendInput | AT-SPI + `xdotool` | CGEvent + System Events | `adb shell input` |
-| Verification screenshot | `PrintWindow` (PNG / inline MCP) | `import` / `scrot` | `screencapture` | `adb exec-out screencap` |
-| Process / GPU metrics | DXGI + PDH + ToolHelp | `/proc` + `lspci` | `ps` + `system_profiler` | `dumpsys meminfo` |
-| In-app frame probe | `sshdesk-probe` | `sshdesk-probe` | `sshdesk-probe` | — |
+| Crate / Path | Description |
+| --- | --- |
+| [`crates/playdesk`](crates/playdesk) | Single static Rust binary: CLI, desktop/Android `host`, SSH `bridge`, and stdio `mcp` server |
+| [`crates/playdesk-probe`](crates/playdesk-probe) | Embeddable Rust crate for self-drawn GPU apps (GPUI, egui, Skia): live FPS/p50/p95/p99 frame timing, input latency, custom semantic nodes, and named actions |
+| [`crates/playdesk-hub`](crates/playdesk-hub) | Lightweight `axum` web dashboard with SSE log streaming, 1-click Matrix Run, side-by-side platform screenshot & FPS comparison, and reverse-connecting macOS/Windows workers |
+| [`lab/linux`](lab/linux) & [`lab/android`](lab/android) | Headless Xvfb + AT-SPI Docker lab and KVM Android emulator setup scripts |
 
 ---
 
 ## Quick Start
 
-### 1. Install or build from source
+### 1. Download prebuilt binary or build from source
 
-Download prebuilt binaries from [GitHub Releases](https://github.com/frakw/sshdesk/releases) (Linux, Windows, macOS Apple Silicon), or build from source (Rust 1.90+):
+Grab `v0.1.0` binaries for Linux, Windows, and macOS Apple Silicon from [GitHub Releases](https://github.com/frakw/playdesk/releases), or build with Rust 1.90+:
 
 ```bash
-git clone https://github.com/frakw/sshdesk.git
-cd sshdesk
+git clone https://github.com/frakw/playdesk.git
+cd playdesk
 cargo build --release --workspace
 ```
 
-### 2. Drive Windows, Linux, macOS, or Android with the same CLI
+### 2. Drive Windows, Linux, macOS, or Android with one CLI
 
 ```bash
-# Start host inside the target desktop session (Windows / Linux / macOS)
-sshdesk host
+# Start host inside the target Windows / Linux / macOS desktop session
+playdesk host
 
-# Drive remotely over SSH
-sshdesk --ssh my-box windows
-sshdesk --ssh my-box tree --window "Notes"
-sshdesk --ssh my-box invoke 4
-sshdesk --ssh my-box shot --out shot.png
+# Drive remotely over plain SSH
+playdesk --ssh my-win-box windows
+playdesk --ssh my-win-box tree --window "Demo"
+playdesk --ssh my-win-box invoke 9
+playdesk --ssh my-win-box shot --window "Demo" --out verify.png
 
 # Drive an Android emulator or device directly
-sshdesk --adb tree
-sshdesk --adb click 2
-sshdesk --adb type "hello"
-sshdesk --adb shot --out android.png
+playdesk --adb tree
+playdesk --adb invoke 1
+playdesk --adb shot --out android.png
 ```
 
-### 3. Connect as an MCP Server (Claude Desktop, Cursor, Antigravity, etc.)
+### 3. Connect as an MCP Server (Claude Desktop, Cursor, Antigravity)
 
 ```json
 {
   "mcpServers": {
-    "sshdesk-win": {
-      "command": "sshdesk",
+    "playdesk-win": {
+      "command": "playdesk",
       "args": ["mcp", "--ssh", "my-win-box"]
     },
-    "sshdesk-android": {
-      "command": "sshdesk",
+    "playdesk-android": {
+      "command": "playdesk",
       "args": ["mcp", "--adb"]
     }
   }
 }
 ```
 
-### 4. Embed `sshdesk-probe` in self-drawn GPU apps (GPUI, egui, etc.)
+### 4. Embed `playdesk-probe` in self-drawn GPU apps (GPUI, egui, Skia)
 
 ```rust
-use sshdesk_probe::{Probe, ProbeNode};
+use playdesk_probe::{Probe, ProbeNode};
 use serde_json::json;
 
 let probe = Probe::start("my-app")?;
 probe.record_frame(frame_duration);
-probe.register_action("open_settings", |_| Ok(json!({ "ok": true })));
+probe.register_action("navigate", |args| Ok(json!({ "ok": true, "args": args })));
 ```
 
-Then query from CLI or MCP (`probe_metrics`, `probe_tree`, `probe_action`):
+Try the included example:
 
 ```bash
-cargo run -p sshdesk-probe --example demo_app
+cargo run -p playdesk-probe --example demo_app
 # In another terminal:
-sshdesk metrics --app demo
-sshdesk app --app demo tree
-sshdesk app --app demo action --name navigate --args '{"route":"/settings"}'
+playdesk metrics --app demo
+playdesk app --app demo tree
+playdesk app --app demo action --name navigate --args '{"route":"/settings"}'
 ```
 
-### 5. Start `sshdesk-hub` (Build Matrix & Side-by-Side Comparison)
+### 5. Launch `playdesk-hub` (6-Platform Build & Side-by-Side Comparison)
 
 ```bash
-cp crates/sshdesk-hub/sshdesk-hub.example.toml sshdesk-hub.toml
-SSHDESK_HUB_CONFIG=sshdesk-hub.toml ./target/release/sshdesk-hub
+cp crates/playdesk-hub/playdesk-hub.example.toml playdesk-hub.toml
+PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 ```
 
-Open `http://<hub-ip>:8080`, click **+ Pair Remote Worker** to attach macOS and Windows machines, and click **▶ Run All Online Platforms** to build and compare screenshots, FPS/p95 metrics, and accessibility tree snapshots side-by-side.
-
-Workers and scripts can attach structured performance & UI tree metrics to any job via:
-
-```bash
-curl -X POST -H "Authorization: Bearer $HUB_TOKEN" -H "Content-Type: application/json" \
-  -d '{"fps":60.0,"p95_ms":6.2,"dropped":0,"mem_mb":128.5,"tree_snapshot":"[1] window \"Demo\""}' \
-  "http://127.0.0.1:${HUB_PORT}/api/worker/jobs/${HUB_JOB_ID}/metrics"
-```
+Open `http://<hub-ip>:8080`, click **+ Pair Remote Worker** to attach macOS and Windows nodes, and click **▶ Run All Online Platforms** to view side-by-side screenshots, FPS/p95 metrics, and accessibility tree snapshots.
 
 ---
 
-## Security & Contributing
+## Security & License
 
-- Read [SECURITY.md](SECURITY.md) before exposing `sshdesk-hub` beyond a private LAN or VPN.
-- Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+- Read [SECURITY.md](SECURITY.md) before exposing `playdesk-hub` outside a private LAN or VPN.
+- Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).

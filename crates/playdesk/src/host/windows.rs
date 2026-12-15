@@ -59,7 +59,7 @@ impl Win {
                 return Ok(w);
             }
         }
-        bail!("no matching window (try `sshdesk windows`)")
+        bail!("no matching window (try `playdesk windows`)")
     }
 
     fn node(&self, e: &UIElement, id: u32, depth: u16) -> Node {
@@ -261,7 +261,7 @@ impl Platform for Win {
             }
             "shot" => {
                 let path = p.get("path").and_then(Value::as_str).map(String::from).unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("sshdesk-{}.png", std::process::id())).to_string_lossy().into_owned()
+                    std::env::temp_dir().join(format!("playdesk-{}.png", std::process::id())).to_string_lossy().into_owned()
                 });
                 let (win, crop) = if p.get("id").is_some() {
                     let e = self.el(p)?;

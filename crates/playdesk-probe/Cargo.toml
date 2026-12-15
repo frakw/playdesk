@@ -1,6 +1,6 @@
 [package]
-name = "sshdesk-probe"
-description = "Lightweight in-app telemetry and semantic driver probe for sshdesk (frame timing, input latency, named actions, custom UI tree)"
+name = "playdesk-probe"
+description = "Lightweight in-app telemetry and semantic driver probe for playdesk (frame timing, input latency, named actions, custom UI tree)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

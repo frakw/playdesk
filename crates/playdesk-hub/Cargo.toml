@@ -1,6 +1,6 @@
 [package]
-name = "sshdesk-hub"
-description = "Cross-platform build & device-lab control plane and web dashboard for sshdesk"
+name = "playdesk-hub"
+description = "Cross-platform build & device-lab control plane and web dashboard for playdesk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

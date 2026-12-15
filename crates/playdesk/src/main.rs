@@ -1,4 +1,4 @@
-//! sshdesk: let an AI agent drive and measure desktop & Android apps over SSH, with text instead of screenshots.
+//! playdesk: let an AI agent drive and measure desktop & Android apps over SSH, with text instead of screenshots.
 
 mod host;
 mod mcp;
@@ -20,8 +20,8 @@ struct Cli {
     /// Drive a remote machine over SSH (runs `ssh HOST <remote-bin> bridge`)
     #[arg(long, global = true)]
     ssh: Option<String>,
-    /// sshdesk binary path on the remote SSH machine
-    #[arg(long, global = true, default_value = "sshdesk")]
+    /// playdesk binary path on the remote SSH machine
+    #[arg(long, global = true, default_value = "playdesk")]
     remote_bin: String,
     /// Drive an Android device or emulator directly via `adb` (optional device serial)
     #[arg(long, global = true)]
@@ -39,14 +39,14 @@ enum Cmd {
     Host,
     /// Start the host in the desktop session now and at every logon (Windows: a scheduled task)
     Install,
-    /// Connect stdin/stdout to the host (what an agent runs through `ssh <machine> sshdesk bridge`)
+    /// Connect stdin/stdout to the host (what an agent runs through `ssh <machine> playdesk bridge`)
     Bridge,
     /// Model Context Protocol server on stdio (for AI agents); supports --ssh or --adb
     Mcp {
         /// SSH destination whose desktop to drive (overrides global --ssh)
         #[arg(long)]
         ssh: Option<String>,
-        /// sshdesk command on the remote machine
+        /// playdesk command on the remote machine
         #[arg(long)]
         remote_bin: Option<String>,
     },
@@ -136,15 +136,15 @@ enum Cmd {
     },
     /// Graphics adapters
     Gpu,
-    /// Query live frame timing & input-to-frame metrics from an in-app `sshdesk-probe`
+    /// Query live frame timing & input-to-frame metrics from an in-app `playdesk-probe`
     Metrics {
-        /// Application name passed to `sshdesk_probe::Probe::start(app)`
+        /// Application name passed to `playdesk_probe::Probe::start(app)`
         #[arg(long)]
         app: String,
     },
-    /// Interact with an in-app `sshdesk-probe` (tree, state, actions, action)
+    /// Interact with an in-app `playdesk-probe` (tree, state, actions, action)
     App {
-        /// Application name passed to `sshdesk_probe::Probe::start(app)`
+        /// Application name passed to `playdesk_probe::Probe::start(app)`
         #[arg(long)]
         app: String,
         /// Operation: tree | state | actions | action
@@ -219,7 +219,7 @@ fn main() -> Result<()> {
         call_over_ssh(ssh_host, &cli.remote_bin, method, params)?
     } else if method.starts_with("probe_") {
         let app = params.get("app").and_then(Value::as_str).context("missing --app")?.to_string();
-        sshdesk_probe::query_probe(&app, method.trim_start_matches("probe_"), params)?
+        playdesk_probe::query_probe(&app, method.trim_start_matches("probe_"), params)?
     } else {
         let mut c = pipe::Client::connect()?;
         c.call(method, params)?
@@ -250,7 +250,7 @@ fn call_over_ssh(host: &str, remote_bin: &str, method: &str, params: Value) -> R
     let n = stdout.read_line(&mut line)?;
     let _ = child.wait();
     if n == 0 {
-        bail!("ssh bridge closed (is `sshdesk host` running on {host}?)");
+        bail!("ssh bridge closed (is `playdesk host` running on {host}?)");
     }
     let r: proto::Response = serde_json::from_str(&line)?;
     match (r.result, r.error) {
@@ -342,7 +342,7 @@ fn install() -> Result<()> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()?;
-        let task = format!("sshdesk-{}", pipe::user_name());
+        let task = format!("playdesk-{}", pipe::user_name());
         let tr = format!("\"{}\" host", exe.display());
         let st = std::process::Command::new("schtasks")
             .args(["/Create", "/F", "/TN", &task, "/SC", "ONLOGON", "/IT", "/RL", "LIMITED", "/TR", &tr])
@@ -356,6 +356,6 @@ fn install() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        anyhow::bail!("on Linux/macOS, start `sshdesk host` from your desktop session (e.g. a systemd --user unit or LaunchAgent)")
+        anyhow::bail!("on Linux/macOS, start `playdesk host` from your desktop session (e.g. a systemd --user unit or LaunchAgent)")
     }
 }

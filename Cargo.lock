@@ -1093,6 +1093,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "playdesk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "atspi",
+ "base64",
+ "clap",
+ "getrandom 0.3.4",
+ "interprocess",
+ "playdesk-probe",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "uiautomation",
+ "windows",
+ "zbus",
+]
+
+[[package]]
+name = "playdesk-hub"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower-http",
+]
+
+[[package]]
+name = "playdesk-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "interprocess",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1362,53 +1409,6 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
-name = "sshdesk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "atspi",
- "base64",
- "clap",
- "getrandom 0.3.4",
- "interprocess",
- "png",
- "pollster",
- "serde",
- "serde_json",
- "sshdesk-probe",
- "uiautomation",
- "windows",
- "zbus",
-]
-
-[[package]]
-name = "sshdesk-hub"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "getrandom 0.3.4",
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-stream",
- "toml",
- "tower-http",
-]
-
-[[package]]
-name = "sshdesk-probe"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "interprocess",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "static_assertions"

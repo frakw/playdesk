@@ -84,7 +84,7 @@ impl Lin {
                 }
             return Ok(w);
         }
-        bail!("no matching window (try `sshdesk windows`)")
+        bail!("no matching window (try `playdesk windows`)")
     }
 
     async fn node(&self, r: &ObjectRefOwned, id: u32, depth: u16) -> Result<(Node, bool)> {
@@ -354,7 +354,7 @@ impl Platform for Lin {
 }
 
 fn linux_shot(p: &Value, rects: &HashMap<u32, [i32; 4]>) -> Result<Value> {
-    let tmp = std::env::temp_dir().join(format!("sshdesk-shot-{}.png", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("playdesk-shot-{}.png", std::process::id()));
     let out_path = p
         .get("path")
         .and_then(Value::as_str)

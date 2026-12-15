@@ -1,5 +1,5 @@
 [package]
-name = "sshdesk"
+name = "playdesk"
 description = "Let an AI agent drive and measure desktop apps over SSH, with text instead of screenshots"
 version.workspace = true
 edition.workspace = true
@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 interprocess = "2.4"
 getrandom = "0.3"
-sshdesk-probe = { path = "../sshdesk-probe" }
+playdesk-probe = { path = "../playdesk-probe" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = "0.30"

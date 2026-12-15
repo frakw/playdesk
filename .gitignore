@@ -4,6 +4,6 @@
 **/data
 *.log
 .DS_Store
-sshdesk-hub.toml
+playdesk-hub.toml
 __pycache__/
 *.pyc

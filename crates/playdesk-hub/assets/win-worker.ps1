@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Token,
     [string]$WorkerName = "Windows Worker ($env:COMPUTERNAME)",
     [string]$WorkerId = ("win-" + $env:COMPUTERNAME.ToLower()),
-    [string]$WorkDir = (Join-Path $env:LOCALAPPDATA "sshdesk-worker"),
+    [string]$WorkDir = (Join-Path $env:LOCALAPPDATA "playdesk-worker"),
     [string]$BuildScript = "scripts\windows.ps1"
 )
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
@@ -63,7 +63,7 @@ function Send-Log([string]$JobId, [string[]]$Lines, [string]$Summary = $null) {
 
 function Run-WindowsBuild([string]$JobId) {
     Send-Log $JobId @("==> Syncing source snapshot from hub...") "Downloading source..."
-    $tmp = Join-Path $env:TEMP "sshdesk-win-$JobId"
+    $tmp = Join-Path $env:TEMP "playdesk-win-$JobId"
     $srcDir = Join-Path $tmp "src"
     $outDir = Join-Path $tmp "out"
     New-Item -ItemType Directory -Force -Path $srcDir, $outDir | Out-Null
@@ -71,8 +71,8 @@ function Run-WindowsBuild([string]$JobId) {
     try {
         Invoke-WebRequest -Uri "$HubUrl/api/source/repo.tar.gz" -Headers $Headers -OutFile $tgz -TimeoutSec 120 -UseBasicParsing
         & tar -xzf $tgz -C $srcDir
-        $env:SSHDESK_OUT_DIR = $outDir
-        $env:SSHDESK_JOB_ID = $JobId
+        $env:PLAYDESK_OUT_DIR = $outDir
+        $env:PLAYDESK_JOB_ID = $JobId
 
         $scriptPath = Join-Path $srcDir $BuildScript
         Push-Location $srcDir
