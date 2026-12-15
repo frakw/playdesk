@@ -74,11 +74,10 @@ impl Lin {
             if title.as_ref().is_some_and(|t| !name.contains(t)) {
                 continue;
             }
-            if let Some(want) = pid {
-                if self.pid_of(&w).await != Some(want) {
+            if let Some(want) = pid
+                && self.pid_of(&w).await != Some(want) {
                     continue;
                 }
-            }
             return Ok(w);
         }
         bail!("no matching window (try `sshdesk windows`)")
@@ -107,29 +106,26 @@ impl Lin {
         }
         let mut actions = Vec::new();
         let px = p.proxies().await.map_err(e)?;
-        if ifaces.contains(Interface::Action) {
-            if let Ok(a) = px.action().await {
-                if a.n_actions().await.unwrap_or(0) > 0 {
+        if ifaces.contains(Interface::Action)
+            && let Ok(a) = px.action().await
+                && a.n_actions().await.unwrap_or(0) > 0 {
                     actions.push(if st.contains(State::Checkable) { "toggle".to_string() } else { "invoke".to_string() });
                 }
-            }
-        }
         let mut value = None;
         if ifaces.contains(Interface::EditableText) && st.contains(State::Editable) {
             actions.push("set_value".into());
         }
-        if ifaces.contains(Interface::Text) {
-            if let Ok(t) = px.text().await {
+        if ifaces.contains(Interface::Text)
+            && let Ok(t) = px.text().await {
                 let n = t.character_count().await.unwrap_or(0);
                 if n > 0 || actions.iter().any(|a| a == "set_value") {
                     let s = t.get_text(0, n.min(500)).await.unwrap_or_default();
                     value = Some(s);
                 }
             }
-        }
         let mut rect = [0, 0, 0, 0];
-        if ifaces.contains(Interface::Component) {
-            if let Ok(c) = px.component().await {
+        if ifaces.contains(Interface::Component)
+            && let Ok(c) = px.component().await {
                 if let Ok((x, y, w, h)) = c.get_extents(CoordType::Screen).await {
                     rect = [x, y, w, h];
                 }
@@ -137,7 +133,6 @@ impl Lin {
                     actions.push("focus".into());
                 }
             }
-        }
         let role = p.get_role_name().await.unwrap_or_else(|_| "unknown".into()).replace(' ', "_");
         let name = p.name().await.unwrap_or_default();
         // Text that only repeats the name adds nothing
@@ -179,13 +174,12 @@ impl Lin {
                 continue;
             }
             nodes.push(node);
-            if depth < max_depth {
-                if let Ok(p) = self.proxy(&r).await {
+            if depth < max_depth
+                && let Ok(p) = self.proxy(&r).await {
                     for k in self.children(&p).await.into_iter().rev() {
                         stack.push((k, depth + 1));
                     }
                 }
-            }
             self.cache.insert(id, r);
         }
         Ok(json!({ "nodes": nodes, "truncated": truncated }))

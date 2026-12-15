@@ -1,0 +1,1248 @@
+//! sshdesk-hub: cross-platform build & device-lab control plane and live SSE web dashboard.
+//!
+//! Configuration is loaded from `sshdesk-hub.toml` (or `SSHDESK_HUB_CONFIG`), with
+//! environment overrides (`SSHDESK_HUB_BIND`, `SSHDESK_HUB_DATA`, `SSHDESK_HUB_REPO`,
+//! `SSHDESK_HUB_SCRIPTS`, `SSHDESK_HUB_PROJECT`) and sensible built-in defaults.
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        Html, IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    path::{Path as FsPath, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::{Mutex, Notify, broadcast},
+};
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tower_http::services::ServeDir;
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const MAC_WORKER_PY: &str = include_str!("../assets/mac-worker.py");
+const INSTALL_MAC_SH: &str = include_str!("../assets/install-mac.sh");
+const WIN_WORKER_PS1: &str = include_str!("../assets/win-worker.ps1");
+
+const MAX_LOG_LINES: usize = 3500;
+const MAX_UPLOAD_BYTES: usize = 600 * 1024 * 1024; // 600 MiB
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TargetSpec {
+    id: String,
+    platform: String,
+    label: String,
+    runner: String, // "local" | "macos" | "windows"
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+struct HubSection {
+    project_name: Option<String>,
+    bind: Option<String>,
+    repo_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    scripts_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+struct HubConfigFile {
+    #[serde(default)]
+    hub: HubSection,
+    #[serde(default)]
+    targets: Vec<TargetSpec>,
+}
+
+fn default_targets() -> Vec<TargetSpec> {
+    vec![
+        TargetSpec {
+            id: "core-test".into(),
+            platform: "core".into(),
+            label: "Unit Tests".into(),
+            runner: "local".into(),
+            description: "Run workspace unit tests on the hub host".into(),
+        },
+        TargetSpec {
+            id: "linux".into(),
+            platform: "linux".into(),
+            label: "Linux (Native)".into(),
+            runner: "local".into(),
+            description: "Build native Linux binary via scripts/build-linux.sh".into(),
+        },
+        TargetSpec {
+            id: "android".into(),
+            platform: "android".into(),
+            label: "Android APK".into(),
+            runner: "local".into(),
+            description: "Build Android APK and optionally test on headless emulator".into(),
+        },
+        TargetSpec {
+            id: "web".into(),
+            platform: "web".into(),
+            label: "Web (WASM)".into(),
+            runner: "local".into(),
+            description: "Build WebAssembly bundle and publish to /web-preview/".into(),
+        },
+        TargetSpec {
+            id: "windows".into(),
+            platform: "windows".into(),
+            label: "Windows (Native)".into(),
+            runner: "windows".into(),
+            description: "Build native Windows executable on a connected Windows Worker".into(),
+        },
+        TargetSpec {
+            id: "mac-check".into(),
+            platform: "macos".into(),
+            label: "macOS Health Check".into(),
+            runner: "macos".into(),
+            description: "Inspect Xcode, Rust, iOS Simulators, and signing certs on the Mac Worker".into(),
+        },
+        TargetSpec {
+            id: "macos".into(),
+            platform: "macos".into(),
+            label: "macOS (.app / .dmg)".into(),
+            runner: "macos".into(),
+            description: "Build native macOS app bundle and installer DMG on a Mac Worker".into(),
+        },
+        TargetSpec {
+            id: "ios-sim".into(),
+            platform: "ios".into(),
+            label: "iOS Simulator".into(),
+            runner: "macos".into(),
+            description: "Build for iOS Simulator, boot device, and upload a screenshot".into(),
+        },
+        TargetSpec {
+            id: "ios-ipa".into(),
+            platform: "ios".into(),
+            label: "iOS Device (.ipa)".into(),
+            runner: "macos".into(),
+            description: "Build and package an iOS device .ipa on a Mac Worker".into(),
+        },
+    ]
+}
+
+fn load_config(path: Option<&FsPath>) -> HubConfigFile {
+    let candidate = path
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("SSHDESK_HUB_CONFIG").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("sshdesk-hub.toml"));
+    if let Ok(raw) = std::fs::read_to_string(&candidate) {
+        match toml::from_str::<HubConfigFile>(&raw) {
+            Ok(cfg) => return cfg,
+            Err(e) => eprintln!("warning: failed to parse {}: {e}", candidate.display()),
+        }
+    }
+    HubConfigFile::default()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum JobStatus {
+    Queued,
+    Running,
+    Success,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ArtifactInfo {
+    name: String,
+    target: String,
+    size: u64,
+    sha256: String,
+    created_at: DateTime<Utc>,
+    job_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScreenshotInfo {
+    name: String,
+    target: String,
+    label: String,
+    created_at: DateTime<Utc>,
+    job_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Job {
+    id: String,
+    target: String,
+    title: String,
+    runner: String,
+    status: JobStatus,
+    worker_id: Option<String>,
+    commit: String,
+    created_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+    duration_secs: Option<f64>,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    logs: Vec<String>,
+    #[serde(default)]
+    artifacts: Vec<ArtifactInfo>,
+    #[serde(default)]
+    screenshots: Vec<ScreenshotInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct WorkerTelemetry {
+    #[serde(default)]
+    cpu_pct: Option<f32>,
+    #[serde(default)]
+    mem_used_gb: Option<f32>,
+    #[serde(default)]
+    mem_total_gb: Option<f32>,
+    #[serde(default)]
+    disk_free_gb: Option<f32>,
+    #[serde(default)]
+    battery_pct: Option<f32>,
+    #[serde(default)]
+    battery_charging: Option<bool>,
+    #[serde(default)]
+    xcode_version: Option<String>,
+    #[serde(default)]
+    rust_version: Option<String>,
+    #[serde(default)]
+    simulators: Vec<String>,
+    #[serde(default)]
+    signing_identities: Vec<String>,
+    #[serde(default)]
+    chip: Option<String>,
+    #[serde(default)]
+    os_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkerRecord {
+    id: String,
+    name: String,
+    os: String,
+    arch: String,
+    hostname: String,
+    capabilities: Vec<String>,
+    status: String,
+    current_job: Option<String>,
+    last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    last_seen_mono: Option<Instant>,
+    online: bool,
+    telemetry: WorkerTelemetry,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct LocalTelemetry {
+    hostname: String,
+    ips: Vec<String>,
+    cpu_load: String,
+    mem_used_gb: f32,
+    mem_total_gb: f32,
+    disk_free_gb: f32,
+    emulator_status: String,
+    git_branch: String,
+    git_commit: String,
+    git_subject: String,
+    web_preview_ready: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SseEvent {
+    StateUpdated,
+    JobLog { job_id: String, lines: Vec<String> },
+    JobChanged { job_id: String, status: JobStatus },
+    WorkerChanged { worker_id: String, online: bool },
+}
+
+struct HubState {
+    project_name: String,
+    targets: Vec<TargetSpec>,
+    data_dir: PathBuf,
+    repo_dir: PathBuf,
+    scripts_dir: PathBuf,
+    token: String,
+    port: u16,
+    jobs: Mutex<Vec<Job>>,
+    workers: Mutex<HashMap<String, WorkerRecord>>,
+    local: Mutex<LocalTelemetry>,
+    cancelled: Mutex<HashMap<String, bool>>,
+    tx: broadcast::Sender<SseEvent>,
+    worker_notify: Notify,
+    local_notify: Notify,
+}
+
+impl HubState {
+    fn emit(&self, ev: SseEvent) {
+        let _ = self.tx.send(ev);
+    }
+
+    fn target_spec(&self, id: &str) -> Option<&TargetSpec> {
+        self.targets.iter().find(|t| t.id == id)
+    }
+
+    async fn save_jobs(&self) {
+        let jobs = self.jobs.lock().await;
+        let trimmed: Vec<Job> = jobs
+            .iter()
+            .take(60)
+            .map(|j| {
+                let mut c = j.clone();
+                if c.logs.len() > 200 {
+                    c.logs = c.logs[c.logs.len() - 200..].to_vec();
+                }
+                c
+            })
+            .collect();
+        drop(jobs);
+        let p = self.data_dir.join("jobs.json");
+        let tmp = p.with_extension("json.tmp");
+        if let Ok(json) = serde_json::to_string_pretty(&trimmed)
+            && tokio::fs::write(&tmp, json).await.is_ok()
+        {
+            let _ = tokio::fs::rename(&tmp, &p).await;
+        }
+    }
+
+    async fn append_logs(&self, job_id: &str, lines: Vec<String>) {
+        if lines.is_empty() {
+            return;
+        }
+        let log_file = self.data_dir.join("logs").join(format!("{job_id}.log"));
+        if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open(&log_file).await {
+            use tokio::io::AsyncWriteExt;
+            let mut buf = String::new();
+            for l in &lines {
+                buf.push_str(l);
+                buf.push('\n');
+            }
+            let _ = f.write_all(buf.as_bytes()).await;
+        }
+        {
+            let mut jobs = self.jobs.lock().await;
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+                j.logs.extend(lines.iter().cloned());
+                if j.logs.len() > MAX_LOG_LINES {
+                    let drop_n = j.logs.len() - MAX_LOG_LINES;
+                    j.logs.drain(0..drop_n);
+                }
+            }
+        }
+        self.emit(SseEvent::JobLog { job_id: job_id.to_string(), lines });
+    }
+}
+
+fn load_or_create_token(data_dir: &FsPath) -> String {
+    let p = data_dir.join("token.txt");
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        let trimmed = t.trim().to_string();
+        if trimmed.len() >= 32 {
+            return trimmed;
+        }
+    }
+    let mut raw = [0u8; 24];
+    let _ = getrandom::fill(&mut raw);
+    let token = hex::encode(raw);
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&p, format!("{token}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    token
+}
+
+fn load_jobs(data_dir: &FsPath) -> Vec<Job> {
+    let p = data_dir.join("jobs.json");
+    let mut jobs: Vec<Job> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for j in &mut jobs {
+        if j.status == JobStatus::Running {
+            j.status = JobStatus::Failed;
+            j.summary = "Interrupted by hub restart".into();
+            j.finished_at = Some(Utc::now());
+        }
+    }
+    jobs
+}
+
+fn check_token(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|t| t == expected)
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = FsPath::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let clean: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    if clean.is_empty() || clean.starts_with('.') {
+        "artifact.bin".into()
+    } else {
+        clean
+    }
+}
+
+async fn collect_local_telemetry(repo_dir: &FsPath, data_dir: &FsPath) -> LocalTelemetry {
+    let hostname = tokio::fs::read_to_string("/etc/hostname")
+        .await
+        .unwrap_or_else(|_| "sshdesk-hub".into())
+        .trim()
+        .to_string();
+
+    let cpu_load = tokio::fs::read_to_string("/proc/loadavg")
+        .await
+        .ok()
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| "—".into());
+
+    let (mut mem_total_gb, mut mem_used_gb) = (0.0f32, 0.0f32);
+    if let Ok(mi) = tokio::fs::read_to_string("/proc/meminfo").await {
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        for line in mi.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            }
+        }
+        if total_kb > 0 {
+            mem_total_gb = total_kb as f32 / (1024.0 * 1024.0);
+            mem_used_gb = total_kb.saturating_sub(avail_kb) as f32 / (1024.0 * 1024.0);
+        }
+    }
+
+    let disk_free_gb = Command::new("df")
+        .args(["-BG", "--output=avail"])
+        .arg(data_dir)
+        .output()
+        .await
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().nth(1)?.trim().trim_end_matches('G').parse::<f32>().ok())
+        .unwrap_or(0.0);
+
+    let ips = Command::new("sh")
+        .args(["-c", "ip -4 -o addr show | awk '$2 ~ /^(enp|eth|wlan|tailscale|zt)/ {split($4,a,\"/\"); print a[1]}'"])
+        .output()
+        .await
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default();
+
+    let adb_path = std::env::var("HOME")
+        .map(|h| format!("{h}/android/sdk/platform-tools/adb"))
+        .ok()
+        .filter(|p| FsPath::new(p).exists())
+        .unwrap_or_else(|| "adb".into());
+    let emulator_status = Command::new(&adb_path)
+        .arg("devices")
+        .output()
+        .await
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| {
+            let devs: Vec<&str> = s
+                .lines()
+                .skip(1)
+                .filter(|l| l.contains("\tdevice"))
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            if devs.is_empty() { "Idle".into() } else { format!("Online ({})", devs.join(", ")) }
+        })
+        .unwrap_or_else(|| "adb not found".into());
+
+    let git_out = Command::new("git")
+        .args(["-C", &repo_dir.to_string_lossy(), "log", "-1", "--format=%D|%h|%s"])
+        .output()
+        .await
+        .ok()
+        .and_then(|o| if o.status.success() { String::from_utf8(o.stdout).ok() } else { None })
+        .unwrap_or_default();
+    let mut parts = git_out.trim().splitn(3, '|');
+    let git_branch = parts.next().unwrap_or("main").replace("HEAD -> ", "");
+    let git_commit = parts.next().unwrap_or("unknown").to_string();
+    let git_subject = parts.next().unwrap_or("").to_string();
+
+    let web_preview_ready = data_dir.join("web-preview").join("index.html").exists();
+
+    LocalTelemetry {
+        hostname,
+        ips,
+        cpu_load,
+        mem_used_gb: (mem_used_gb * 10.0).round() / 10.0,
+        mem_total_gb: (mem_total_gb * 10.0).round() / 10.0,
+        disk_free_gb,
+        emulator_status,
+        git_branch: if git_branch.is_empty() { "main".into() } else { git_branch },
+        git_commit,
+        git_subject,
+        web_preview_ready,
+    }
+}
+
+async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    let local = state.local.lock().await.clone();
+    let mut workers: Vec<WorkerRecord> = state.workers.lock().await.values().cloned().collect();
+    workers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+    let jobs: Vec<Job> = state
+        .jobs
+        .lock()
+        .await
+        .iter()
+        .take(30)
+        .map(|j| {
+            let mut c = j.clone();
+            if c.logs.len() > 120 {
+                c.logs = c.logs[c.logs.len() - 120..].to_vec();
+            }
+            c
+        })
+        .collect();
+
+    let mut latest_by_target: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut all_artifacts: Vec<ArtifactInfo> = Vec::new();
+    let mut all_screenshots: Vec<ScreenshotInfo> = Vec::new();
+    for j in &jobs {
+        latest_by_target.entry(j.target.clone()).or_insert_with(|| {
+            serde_json::json!({
+                "job_id": j.id,
+                "status": j.status,
+                "commit": j.commit,
+                "finished_at": j.finished_at,
+                "duration_secs": j.duration_secs,
+                "summary": j.summary,
+            })
+        });
+        all_artifacts.extend(j.artifacts.iter().cloned());
+        all_screenshots.extend(j.screenshots.iter().cloned());
+    }
+
+    let preferred_ip = local
+        .ips
+        .iter()
+        .find(|ip| ip.starts_with("192.168.") || ip.starts_with("10."))
+        .or_else(|| local.ips.first())
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into());
+
+    Json(serde_json::json!({
+        "project_name": state.project_name,
+        "local": local,
+        "workers": workers,
+        "targets": state.targets,
+        "latest_by_target": latest_by_target,
+        "jobs": jobs,
+        "artifacts": all_artifacts,
+        "screenshots": all_screenshots,
+        "setup": {
+            "port": state.port,
+            "preferred_url": format!("http://{preferred_ip}:{}", state.port),
+            "all_urls": local.ips.iter().map(|ip| format!("http://{ip}:{}", state.port)).collect::<Vec<_>>(),
+            "token": state.token,
+        }
+    }))
+}
+
+async fn api_events(State(state): State<Arc<HubState>>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(ev) => serde_json::to_string(&ev).ok().map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+}
+
+#[derive(Deserialize)]
+struct CreateJobReq {
+    target: String,
+}
+
+async fn api_create_job(State(state): State<Arc<HubState>>, Json(req): Json<CreateJobReq>) -> Response {
+    let Some(spec) = state.target_spec(&req.target).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("unknown target: {}", req.target) })),
+        )
+            .into_response();
+    };
+    let commit = state.local.lock().await.git_commit.clone();
+    let mut rnd = [0u8; 2];
+    let _ = getrandom::fill(&mut rnd);
+    let id = format!("job-{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), hex::encode(rnd));
+    let job = Job {
+        id: id.clone(),
+        target: spec.id,
+        title: spec.label,
+        runner: spec.runner.clone(),
+        status: JobStatus::Queued,
+        worker_id: None,
+        commit,
+        created_at: Utc::now(),
+        started_at: None,
+        finished_at: None,
+        duration_secs: None,
+        exit_code: None,
+        summary: match spec.runner.as_str() {
+            "macos" => "Waiting for macOS Worker...".into(),
+            "windows" => "Waiting for Windows Worker...".into(),
+            _ => "Queued for local runner...".into(),
+        },
+        logs: Vec::new(),
+        artifacts: Vec::new(),
+        screenshots: Vec::new(),
+    };
+    {
+        let mut jobs = state.jobs.lock().await;
+        jobs.insert(0, job.clone());
+    }
+    state.save_jobs().await;
+    state.emit(SseEvent::JobChanged { job_id: id.clone(), status: JobStatus::Queued });
+    state.emit(SseEvent::StateUpdated);
+    if spec.runner != "local" {
+        state.worker_notify.notify_waiters();
+    } else {
+        state.local_notify.notify_one();
+    }
+    (StatusCode::CREATED, Json(job)).into_response()
+}
+
+async fn api_cancel_job(State(state): State<Arc<HubState>>, Path(id): Path<String>) -> Response {
+    state.cancelled.lock().await.insert(id.clone(), true);
+    let mut changed = false;
+    {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == id)
+            && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+        {
+            j.status = JobStatus::Cancelled;
+            j.finished_at = Some(Utc::now());
+            j.summary = "Cancelled by user".into();
+            changed = true;
+        }
+    }
+    if changed {
+        state.save_jobs().await;
+        state.emit(SseEvent::JobChanged { job_id: id, status: JobStatus::Cancelled });
+        state.emit(SseEvent::StateUpdated);
+    }
+    Json(serde_json::json!({ "ok": changed })).into_response()
+}
+
+async fn api_job_log(State(state): State<Arc<HubState>>, Path(id): Path<String>) -> Response {
+    let safe_id = sanitize_filename(&id);
+    let p = state.data_dir.join("logs").join(format!("{safe_id}.log"));
+    match tokio::fs::read_to_string(&p).await {
+        Ok(text) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
+        Err(_) => {
+            let jobs = state.jobs.lock().await;
+            let text = jobs.iter().find(|j| j.id == id).map(|j| j.logs.join("\n")).unwrap_or_default();
+            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct HeartbeatReq {
+    id: String,
+    name: String,
+    os: String,
+    arch: String,
+    hostname: String,
+    capabilities: Vec<String>,
+    status: String,
+    current_job: Option<String>,
+    #[serde(default)]
+    telemetry: WorkerTelemetry,
+}
+
+async fn api_worker_heartbeat(State(state): State<Arc<HubState>>, headers: HeaderMap, Json(req): Json<HeartbeatReq>) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let rec = WorkerRecord {
+        id: req.id.clone(),
+        name: req.name,
+        os: req.os,
+        arch: req.arch,
+        hostname: req.hostname,
+        capabilities: req.capabilities,
+        status: req.status,
+        current_job: req.current_job,
+        last_seen: Utc::now(),
+        last_seen_mono: Some(Instant::now()),
+        online: true,
+        telemetry: req.telemetry,
+    };
+    {
+        let mut workers = state.workers.lock().await;
+        workers.insert(req.id.clone(), rec);
+    }
+    state.emit(SseEvent::WorkerChanged { worker_id: req.id, online: true });
+    state.emit(SseEvent::StateUpdated);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    worker_id: String,
+}
+
+async fn api_worker_poll(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<PollQuery>) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let caps: Vec<String> = state
+            .workers
+            .lock()
+            .await
+            .get(&q.worker_id)
+            .map(|w| w.capabilities.clone())
+            .unwrap_or_default();
+
+        let claimed = {
+            let mut jobs = state.jobs.lock().await;
+            jobs.iter_mut()
+                .rev()
+                .find(|j| j.status == JobStatus::Queued && caps.iter().any(|c| c == &j.target))
+                .map(|j| {
+                    j.status = JobStatus::Running;
+                    j.worker_id = Some(q.worker_id.clone());
+                    j.started_at = Some(Utc::now());
+                    j.summary = format!("Running on {}...", q.worker_id);
+                    j.clone()
+                })
+        };
+
+        if let Some(job) = claimed {
+            state.save_jobs().await;
+            state.emit(SseEvent::JobChanged { job_id: job.id.clone(), status: JobStatus::Running });
+            state.emit(SseEvent::StateUpdated);
+            return Json(serde_json::json!({ "job": job })).into_response();
+        }
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Json(serde_json::json!({ "job": serde_json::Value::Null })).into_response();
+        }
+        let _ = tokio::time::timeout(rem, state.worker_notify.notified()).await;
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerLogReq {
+    lines: Vec<String>,
+    summary: Option<String>,
+}
+
+async fn api_worker_log(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<WorkerLogReq>) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    if let Some(sum) = req.summary {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+            j.summary = sum;
+        }
+    }
+    state.append_logs(&id, req.lines).await;
+    let cancelled = state.cancelled.lock().await.get(&id).copied().unwrap_or(false);
+    Json(serde_json::json!({ "ok": true, "cancelled": cancelled })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkerCompleteReq {
+    exit_code: i32,
+    summary: Option<String>,
+}
+
+async fn api_worker_complete(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<WorkerCompleteReq>) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let final_status = if req.exit_code == 0 { JobStatus::Success } else { JobStatus::Failed };
+    {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == id)
+            && j.status != JobStatus::Cancelled
+        {
+            j.status = final_status.clone();
+            j.exit_code = Some(req.exit_code);
+            let now = Utc::now();
+            j.finished_at = Some(now);
+            j.duration_secs = j.started_at.map(|s| (now - s).num_milliseconds() as f64 / 1000.0);
+            j.summary = req
+                .summary
+                .unwrap_or_else(|| if req.exit_code == 0 { "Succeeded".into() } else { format!("Failed (exit {})", req.exit_code) });
+        }
+    }
+    state.save_jobs().await;
+    state.emit(SseEvent::JobChanged { job_id: id, status: final_status });
+    state.emit(SseEvent::StateUpdated);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    name: String,
+    #[serde(default = "default_kind")]
+    kind: String, // "artifact" | "screenshot"
+    label: Option<String>,
+}
+
+fn default_kind() -> String {
+    "artifact".into()
+}
+
+async fn api_worker_upload(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let clean_name = sanitize_filename(&q.name);
+    let stored_name = format!("{id}-{clean_name}");
+    let mut hasher = Sha256::new();
+    hasher.update(&body);
+    let sha256 = hex::encode(hasher.finalize());
+    let size = body.len() as u64;
+
+    let subdir = if q.kind == "screenshot" { "screenshots" } else { "artifacts" };
+    let dest = state.data_dir.join(subdir).join(&stored_name);
+    if let Err(e) = tokio::fs::write(&dest, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+
+    {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+            if q.kind == "screenshot" {
+                j.screenshots.push(ScreenshotInfo {
+                    name: stored_name.clone(),
+                    target: j.target.clone(),
+                    label: q.label.unwrap_or_else(|| clean_name.clone()),
+                    created_at: Utc::now(),
+                    job_id: id.clone(),
+                });
+            } else {
+                j.artifacts.push(ArtifactInfo {
+                    name: stored_name.clone(),
+                    target: j.target.clone(),
+                    size,
+                    sha256: sha256.clone(),
+                    created_at: Utc::now(),
+                    job_id: id.clone(),
+                });
+            }
+        }
+    }
+    state.save_jobs().await;
+    state.emit(SseEvent::StateUpdated);
+    Json(serde_json::json!({ "ok": true, "name": stored_name, "size": size, "sha256": sha256 })).into_response()
+}
+
+async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    let repo = state.repo_dir.clone();
+    let out = Command::new("tar")
+        .args([
+            "-czf",
+            "-",
+            "--exclude=target",
+            "--exclude=.git",
+            "--exclude=node_modules",
+            "--exclude=data",
+            "-C",
+            &repo.to_string_lossy(),
+            ".",
+        ])
+        .output()
+        .await;
+    match out {
+        Ok(o) if o.status.success() => (
+            [(header::CONTENT_TYPE, "application/gzip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"repo.tar.gz\"")],
+            Body::from(o.stdout),
+        )
+            .into_response(),
+        Ok(o) => (StatusCode::INTERNAL_SERVER_ERROR, String::from_utf8_lossy(&o.stderr).to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupQuery {
+    token: Option<String>,
+    url: Option<String>,
+}
+
+fn check_setup_auth(headers: &HeaderMap, q: &SetupQuery, expected: &str) -> bool {
+    check_token(headers, expected) || q.token.as_deref() == Some(expected)
+}
+
+async fn setup_mac_worker_py(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
+    if !check_setup_auth(&headers, &q, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/x-python; charset=utf-8")], MAC_WORKER_PY).into_response()
+}
+
+async fn setup_win_worker_ps1(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
+    if !check_setup_auth(&headers, &q, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], WIN_WORKER_PS1).into_response()
+}
+
+async fn setup_install_mac_sh(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
+    if !check_setup_auth(&headers, &q, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
+    }
+    let local = state.local.lock().await;
+    let default_ip = local
+        .ips
+        .iter()
+        .find(|ip| ip.starts_with("192.168.") || ip.starts_with("10."))
+        .or_else(|| local.ips.first())
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into());
+    drop(local);
+    let hub_url = q.url.unwrap_or_else(|| format!("http://{default_ip}:{}", state.port));
+    let rendered = INSTALL_MAC_SH
+        .replace("__HUB_URL__", &hub_url)
+        .replace("__HUB_TOKEN__", &state.token);
+    ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], rendered).into_response()
+}
+
+async fn serve_data_file(base: PathBuf, name: String, content_type: &'static str) -> Response {
+    let clean = sanitize_filename(&name);
+    let p = base.join(clean);
+    match tokio::fs::read(&p).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, content_type)], bytes).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+async fn api_artifact_download(State(state): State<Arc<HubState>>, Path(name): Path<String>) -> Response {
+    serve_data_file(state.data_dir.join("artifacts"), name, "application/octet-stream").await
+}
+
+async fn api_screenshot_view(State(state): State<Arc<HubState>>, Path(name): Path<String>) -> Response {
+    serve_data_file(state.data_dir.join("screenshots"), name, "image/png").await
+}
+
+async fn local_runner_loop(state: Arc<HubState>) {
+    loop {
+        let local_host = state.local.lock().await.hostname.clone();
+        let next_job = {
+            let mut jobs = state.jobs.lock().await;
+            jobs.iter_mut()
+                .rev()
+                .find(|j| j.status == JobStatus::Queued && j.runner == "local")
+                .map(|j| {
+                    j.status = JobStatus::Running;
+                    j.worker_id = Some(local_host);
+                    j.started_at = Some(Utc::now());
+                    j.summary = "Running locally...".into();
+                    j.clone()
+                })
+        };
+
+        let Some(job) = next_job else {
+            state.local_notify.notified().await;
+            continue;
+        };
+
+        state.save_jobs().await;
+        state.emit(SseEvent::JobChanged { job_id: job.id.clone(), status: JobStatus::Running });
+        state.emit(SseEvent::StateUpdated);
+
+        let script = state.scripts_dir.join(format!("build-{}.sh", sanitize_filename(&job.target)));
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script)
+            .env("HUB_JOB_ID", &job.id)
+            .env("HUB_REPO_DIR", &state.repo_dir)
+            .env("HUB_DATA_DIR", &state.data_dir)
+            .env("HUB_ARTIFACTS_DIR", state.data_dir.join("artifacts"))
+            .env("HUB_SCREENSHOTS_DIR", state.data_dir.join("screenshots"))
+            .env("HUB_WEB_PREVIEW_DIR", state.data_dir.join("web-preview"))
+            .env("HUB_PORT", state.port.to_string())
+            .env("HUB_TOKEN", &state.token)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let spawn_res = if script.exists() {
+            cmd.spawn()
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("build script not found: {}", script.display()),
+            ))
+        };
+
+        let (exit_code, summary) = match spawn_res {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let st1 = state.clone();
+                let jid1 = job.id.clone();
+                let h_out = tokio::spawn(async move {
+                    if let Some(out) = stdout {
+                        let mut lines = BufReader::new(out).lines();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            st1.append_logs(&jid1, vec![l]).await;
+                        }
+                    }
+                });
+                let st2 = state.clone();
+                let jid2 = job.id.clone();
+                let h_err = tokio::spawn(async move {
+                    if let Some(err) = stderr {
+                        let mut lines = BufReader::new(err).lines();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            st2.append_logs(&jid2, vec![l]).await;
+                        }
+                    }
+                });
+
+                let mut code = -1;
+                loop {
+                    if state.cancelled.lock().await.get(&job.id).copied().unwrap_or(false) {
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            code = st.code().unwrap_or(-1);
+                            break;
+                        }
+                        Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
+                        Err(_) => break,
+                    }
+                }
+                let _ = h_out.await;
+                let _ = h_err.await;
+                let msg = if code == 0 { "Succeeded".into() } else { format!("Failed (exit {code})") };
+                (code, msg)
+            }
+            Err(e) => {
+                state.append_logs(&job.id, vec![format!("[hub error] {e}")]).await;
+                (127, e.to_string())
+            }
+        };
+
+        let final_status = if state.cancelled.lock().await.get(&job.id).copied().unwrap_or(false) {
+            JobStatus::Cancelled
+        } else if exit_code == 0 {
+            JobStatus::Success
+        } else {
+            JobStatus::Failed
+        };
+
+        {
+            let mut jobs = state.jobs.lock().await;
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == job.id) {
+                j.status = final_status.clone();
+                j.exit_code = Some(exit_code);
+                let now = Utc::now();
+                j.finished_at = Some(now);
+                j.duration_secs = j.started_at.map(|s| (now - s).num_milliseconds() as f64 / 1000.0);
+                if j.status != JobStatus::Cancelled {
+                    j.summary = summary;
+                }
+            }
+        }
+        state.save_jobs().await;
+        state.emit(SseEvent::JobChanged { job_id: job.id, status: final_status });
+        state.emit(SseEvent::StateUpdated);
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cfg = load_config(None);
+    let project_name = std::env::var("SSHDESK_HUB_PROJECT")
+        .ok()
+        .or(cfg.hub.project_name)
+        .unwrap_or_else(|| "sshdesk".into());
+    let bind = std::env::var("SSHDESK_HUB_BIND")
+        .ok()
+        .or(cfg.hub.bind)
+        .unwrap_or_else(|| "0.0.0.0:8080".into());
+    let port: u16 = bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let data_dir = std::env::var("SSHDESK_HUB_DATA")
+        .ok()
+        .map(PathBuf::from)
+        .or(cfg.hub.data_dir)
+        .unwrap_or_else(|| PathBuf::from("./data"));
+    let repo_dir = std::env::var("SSHDESK_HUB_REPO")
+        .ok()
+        .map(PathBuf::from)
+        .or(cfg.hub.repo_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let scripts_dir = std::env::var("SSHDESK_HUB_SCRIPTS")
+        .ok()
+        .map(PathBuf::from)
+        .or(cfg.hub.scripts_dir)
+        .unwrap_or_else(|| PathBuf::from("./scripts"));
+    let targets = if cfg.targets.is_empty() { default_targets() } else { cfg.targets };
+
+    for d in ["logs", "artifacts", "screenshots", "web-preview"] {
+        let _ = std::fs::create_dir_all(data_dir.join(d));
+    }
+    let _ = std::fs::create_dir_all(&scripts_dir);
+
+    let token = load_or_create_token(&data_dir);
+    let jobs = load_jobs(&data_dir);
+    let initial_local = collect_local_telemetry(&repo_dir, &data_dir).await;
+    let (tx, _) = broadcast::channel(512);
+
+    let state = Arc::new(HubState {
+        project_name,
+        targets,
+        data_dir: data_dir.clone(),
+        repo_dir,
+        scripts_dir,
+        token,
+        port,
+        jobs: Mutex::new(jobs),
+        workers: Mutex::new(HashMap::new()),
+        local: Mutex::new(initial_local),
+        cancelled: Mutex::new(HashMap::new()),
+        tx,
+        worker_notify: Notify::new(),
+        local_notify: Notify::new(),
+    });
+
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let loc = collect_local_telemetry(&st.repo_dir, &st.data_dir).await;
+                *st.local.lock().await = loc;
+                let mut offline_changed = false;
+                {
+                    let mut workers = st.workers.lock().await;
+                    for w in workers.values_mut() {
+                        let alive = w.last_seen_mono.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+                        if w.online != alive {
+                            w.online = alive;
+                            if !alive {
+                                w.status = "offline".into();
+                            }
+                            offline_changed = true;
+                        }
+                    }
+                }
+                if offline_changed {
+                    st.emit(SseEvent::StateUpdated);
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            local_runner_loop(st).await;
+        });
+    }
+
+    let web_preview_dir = data_dir.join("web-preview");
+    let app = Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/api/state", get(api_state))
+        .route("/api/events", get(api_events))
+        .route("/api/jobs", post(api_create_job))
+        .route("/api/jobs/{id}/cancel", post(api_cancel_job))
+        .route("/api/jobs/{id}/log", get(api_job_log))
+        .route("/api/artifacts/{name}", get(api_artifact_download))
+        .route("/api/screenshots/{name}", get(api_screenshot_view))
+        .route("/api/worker/heartbeat", post(api_worker_heartbeat))
+        .route("/api/worker/poll", get(api_worker_poll))
+        .route("/api/worker/jobs/{id}/log", post(api_worker_log))
+        .route("/api/worker/jobs/{id}/complete", post(api_worker_complete))
+        .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
+        .route("/api/source/repo.tar.gz", get(api_source_tarball))
+        .route("/setup/mac-worker.py", get(setup_mac_worker_py))
+        .route("/setup/install-mac.sh", get(setup_install_mac_sh))
+        .route("/setup/win-worker.ps1", get(setup_win_worker_ps1))
+        .nest_service("/web-preview", ServeDir::new(web_preview_dir))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind sshdesk-hub");
+    println!("sshdesk-hub listening on http://{bind}");
+    axum::serve(listener, app).await.expect("serve sshdesk-hub");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_strips_traversal_and_special_chars() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("My App (v1).dmg"), "My_App__v1_.dmg");
+        assert_eq!(sanitize_filename(".hidden"), "artifact.bin");
+        assert_eq!(sanitize_filename("app-1.0_arm64.tar.gz"), "app-1.0_arm64.tar.gz");
+    }
+
+    #[test]
+    fn check_token_requires_exact_bearer() {
+        let mut h = HeaderMap::new();
+        assert!(!check_token(&h, "secret"));
+        h.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        assert!(!check_token(&h, "secret"));
+        h.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+        assert!(check_token(&h, "secret"));
+    }
+
+    #[test]
+    fn toml_config_parses_example_file() {
+        let raw = include_str!("../sshdesk-hub.example.toml");
+        let cfg: HubConfigFile = toml::from_str(raw).expect("valid example config");
+        assert_eq!(cfg.hub.project_name.as_deref(), Some("My App"));
+        assert!(!cfg.targets.is_empty());
+        assert!(cfg.targets.iter().any(|t| t.id == "macos" && t.runner == "macos"));
+        assert!(cfg.targets.iter().any(|t| t.id == "windows" && t.runner == "windows"));
+    }
+}

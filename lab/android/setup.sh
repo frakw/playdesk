@@ -1,6 +1,7 @@
 #!/bin/sh
 # sshdesk lab: Android emulator in ~/android (no system changes)
 set -e
+mkdir -p ~/android/dl
 cd ~/android
 if [ ! -x jdk/bin/java ]; then
   curl -sSL -o dl/jdk.tgz "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse"

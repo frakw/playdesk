@@ -1,0 +1,77 @@
+# Example configuration for sshdesk-hub.
+# Copy to `sshdesk-hub.toml` (or pass via `SSHDESK_HUB_CONFIG=/path/to/config.toml`).
+# All fields are optional; sensible defaults are used when omitted.
+
+[hub]
+project_name = "My App"
+bind = "0.0.0.0:8080"
+repo_dir = "."
+data_dir = "./data"
+scripts_dir = "./scripts"
+
+# Targets shown in the Web Dashboard build matrix.
+# Each local target executes `<scripts_dir>/build-<id>.sh`.
+# Remote targets (`runner = "macos"` or `"windows"`) are claimed by connected Workers.
+
+[[targets]]
+id = "core-test"
+platform = "core"
+label = "Unit Tests"
+runner = "local"
+description = "Run workspace unit tests on the hub host"
+
+[[targets]]
+id = "linux"
+platform = "linux"
+label = "Linux (Native)"
+runner = "local"
+description = "Build native Linux binary via scripts/build-linux.sh"
+
+[[targets]]
+id = "android"
+platform = "android"
+label = "Android APK"
+runner = "local"
+description = "Build Android APK and optionally verify on headless emulator"
+
+[[targets]]
+id = "web"
+platform = "web"
+label = "Web (WASM)"
+runner = "local"
+description = "Build WebAssembly bundle and publish to /web-preview/"
+
+[[targets]]
+id = "windows"
+platform = "windows"
+label = "Windows (Native)"
+runner = "windows"
+description = "Build native Windows executable on a connected Windows Worker"
+
+[[targets]]
+id = "mac-check"
+platform = "macos"
+label = "macOS Health Check"
+runner = "macos"
+description = "Inspect Xcode, Rust, iOS Simulators, and signing identities on the Mac Worker"
+
+[[targets]]
+id = "macos"
+platform = "macos"
+label = "macOS (.app / .dmg)"
+runner = "macos"
+description = "Build macOS app bundle and installer DMG on a connected Mac Worker"
+
+[[targets]]
+id = "ios-sim"
+platform = "ios"
+label = "iOS Simulator"
+runner = "macos"
+description = "Build for iOS Simulator, boot device, and upload a screenshot"
+
+[[targets]]
+id = "ios-ipa"
+platform = "ios"
+label = "iOS Device (.ipa)"
+runner = "macos"
+description = "Build and package an iOS device .ipa on a connected Mac Worker"
