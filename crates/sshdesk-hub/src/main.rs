@@ -180,6 +180,24 @@ struct ScreenshotInfo {
     job_id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct JobMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p50_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mem_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_snapshot: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Job {
     id: String,
@@ -202,6 +220,8 @@ struct Job {
     artifacts: Vec<ArtifactInfo>,
     #[serde(default)]
     screenshots: Vec<ScreenshotInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metrics: Option<JobMetrics>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -533,6 +553,8 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     let mut latest_by_target: HashMap<String, serde_json::Value> = HashMap::new();
     let mut all_artifacts: Vec<ArtifactInfo> = Vec::new();
     let mut all_screenshots: Vec<ScreenshotInfo> = Vec::new();
+    let mut comparison: Vec<serde_json::Value> = Vec::new();
+    let mut seen_compare: HashMap<String, bool> = HashMap::new();
     for j in &jobs {
         latest_by_target.entry(j.target.clone()).or_insert_with(|| {
             serde_json::json!({
@@ -542,8 +564,22 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
                 "finished_at": j.finished_at,
                 "duration_secs": j.duration_secs,
                 "summary": j.summary,
+                "metrics": j.metrics,
             })
         });
+        if (j.metrics.is_some() || !j.screenshots.is_empty()) && !seen_compare.contains_key(&j.target) {
+            seen_compare.insert(j.target.clone(), true);
+            comparison.push(serde_json::json!({
+                "job_id": j.id,
+                "target": j.target,
+                "title": j.title,
+                "commit": j.commit,
+                "status": j.status,
+                "duration_secs": j.duration_secs,
+                "screenshot": j.screenshots.first().map(|s| s.name.clone()),
+                "metrics": j.metrics,
+            }));
+        }
         all_artifacts.extend(j.artifacts.iter().cloned());
         all_screenshots.extend(j.screenshots.iter().cloned());
     }
@@ -565,6 +601,7 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
         "jobs": jobs,
         "artifacts": all_artifacts,
         "screenshots": all_screenshots,
+        "comparison": comparison,
         "setup": {
             "port": state.port,
             "preferred_url": format!("http://{preferred_ip}:{}", state.port),
@@ -621,6 +658,7 @@ async fn api_create_job(State(state): State<Arc<HubState>>, Json(req): Json<Crea
         logs: Vec::new(),
         artifacts: Vec::new(),
         screenshots: Vec::new(),
+        metrics: None,
     };
     {
         let mut jobs = state.jobs.lock().await;
@@ -875,6 +913,98 @@ async fn api_worker_upload(
     state.save_jobs().await;
     state.emit(SseEvent::StateUpdated);
     Json(serde_json::json!({ "ok": true, "name": stored_name, "size": size, "sha256": sha256 })).into_response()
+}
+
+async fn api_worker_metrics(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(metrics): Json<JobMetrics>,
+) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let mut found = false;
+    {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+            j.metrics = Some(metrics);
+            found = true;
+        }
+    }
+    if found {
+        state.save_jobs().await;
+        state.emit(SseEvent::StateUpdated);
+    }
+    Json(serde_json::json!({ "ok": found })).into_response()
+}
+
+async fn api_matrix_run(State(state): State<Arc<HubState>>) -> Response {
+    let workers: Vec<WorkerRecord> = state.workers.lock().await.values().cloned().collect();
+    let mac_online = workers.iter().any(|w| w.online && w.os == "macos");
+    let win_online = workers.iter().any(|w| w.online && w.os == "windows");
+    let commit = state.local.lock().await.git_commit.clone();
+
+    let mut queued_ids = Vec::new();
+    let mut wake_local = false;
+    let mut wake_worker = false;
+    {
+        let mut jobs = state.jobs.lock().await;
+        for spec in &state.targets {
+            if spec.id == "mac-check" {
+                continue;
+            }
+            let can_run = match spec.runner.as_str() {
+                "local" => true,
+                "macos" => mac_online,
+                "windows" => win_online,
+                _ => false,
+            };
+            if !can_run {
+                continue;
+            }
+            let mut rnd = [0u8; 2];
+            let _ = getrandom::fill(&mut rnd);
+            let id = format!("job-{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), hex::encode(rnd));
+            jobs.insert(
+                0,
+                Job {
+                    id: id.clone(),
+                    target: spec.id.clone(),
+                    title: spec.label.clone(),
+                    runner: spec.runner.clone(),
+                    status: JobStatus::Queued,
+                    worker_id: None,
+                    commit: commit.clone(),
+                    created_at: Utc::now(),
+                    started_at: None,
+                    finished_at: None,
+                    duration_secs: None,
+                    exit_code: None,
+                    summary: "Queued via Matrix Run...".into(),
+                    logs: Vec::new(),
+                    artifacts: Vec::new(),
+                    screenshots: Vec::new(),
+                    metrics: None,
+                },
+            );
+            queued_ids.push(id);
+            if spec.runner == "local" {
+                wake_local = true;
+            } else {
+                wake_worker = true;
+            }
+        }
+    }
+    state.save_jobs().await;
+    state.emit(SseEvent::StateUpdated);
+    if wake_local {
+        state.local_notify.notify_one();
+    }
+    if wake_worker {
+        state.worker_notify.notify_waiters();
+    }
+    (StatusCode::CREATED, Json(serde_json::json!({ "ok": true, "queued": queued_ids }))).into_response()
 }
 
 async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
@@ -1192,6 +1322,7 @@ async fn main() {
         .route("/api/state", get(api_state))
         .route("/api/events", get(api_events))
         .route("/api/jobs", post(api_create_job))
+        .route("/api/matrix/run", post(api_matrix_run))
         .route("/api/jobs/{id}/cancel", post(api_cancel_job))
         .route("/api/jobs/{id}/log", get(api_job_log))
         .route("/api/artifacts/{name}", get(api_artifact_download))
@@ -1201,6 +1332,7 @@ async fn main() {
         .route("/api/worker/jobs/{id}/log", post(api_worker_log))
         .route("/api/worker/jobs/{id}/complete", post(api_worker_complete))
         .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
+        .route("/api/worker/jobs/{id}/metrics", post(api_worker_metrics))
         .route("/api/source/repo.tar.gz", get(api_source_tarball))
         .route("/setup/mac-worker.py", get(setup_mac_worker_py))
         .route("/setup/install-mac.sh", get(setup_install_mac_sh))

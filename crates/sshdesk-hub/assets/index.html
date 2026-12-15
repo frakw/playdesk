@@ -162,7 +162,10 @@
   <h2>Build &amp; Device Nodes</h2>
   <div class="grid-nodes" id="nodes-grid"></div>
 
-  <h2>Build Matrix</h2>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin:22px 0 12px">
+    <h2 style="margin:0">Build Matrix</h2>
+    <button class="btn primary sm" onclick="runAllMatrix()">▶ Run All Online Platforms</button>
+  </div>
   <div class="matrix" id="matrix-grid"></div>
 
   <h2>Job Queue &amp; Live Logs</h2>
@@ -186,14 +189,16 @@
     </div>
   </div>
 
-  <h2>Artifacts &amp; Screenshots</h2>
+  <h2>Artifacts, Screenshots &amp; Side-by-Side Comparison</h2>
   <div class="card">
     <div class="tabs">
       <button class="tab active" id="tab-artifacts" onclick="switchTab('artifacts')">Artifacts</button>
       <button class="tab" id="tab-screenshots" onclick="switchTab('screenshots')">Screenshots</button>
+      <button class="tab" id="tab-compare" onclick="switchTab('compare')">Side-by-Side Comparison</button>
     </div>
     <div id="panel-artifacts"></div>
     <div id="panel-screenshots" style="display:none"></div>
+    <div id="panel-compare" style="display:none"></div>
   </div>
 </div>
 
@@ -402,6 +407,39 @@ function renderAll() {
         </a>
       `).join('') + `</div>`;
 
+  const cmp = STATE.comparison || [];
+  document.getElementById('panel-compare').innerHTML = cmp.length === 0
+    ? '<div style="color:var(--muted);font-size:13px">Run builds or upload metrics via <code>POST /api/worker/jobs/{id}/metrics</code> to compare platforms side-by-side.</div>'
+    : `<div class="gallery">` + cmp.map(c => {
+        const m = c.metrics || {};
+        const pills = [
+          m.fps != null ? `FPS ${m.fps}` : null,
+          m.p95_ms != null ? `p95 ${m.p95_ms}ms` : null,
+          m.dropped != null ? `dropped ${m.dropped}` : null,
+          m.mem_mb != null ? `RAM ${m.mem_mb} MB` : null,
+          m.startup_ms != null ? `boot ${m.startup_ms}ms` : null,
+        ].filter(Boolean).map(x => `<span class="sim-chip">${esc(x)}</span>`).join('');
+        const img = c.screenshot
+          ? `<a href="/api/screenshots/${encodeURIComponent(c.screenshot)}" target="_blank"><img src="/api/screenshots/${encodeURIComponent(c.screenshot)}" alt="${esc(c.target)}"></a>`
+          : `<div style="height:140px;display:grid;place-items:center;background:#07090d;color:var(--muted);font-size:12px">No screenshot</div>`;
+        const tree = m.tree_snapshot
+          ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Accessibility tree snapshot</summary><pre class="codebox" style="max-height:180px;overflow:auto;font-size:11px">${esc(m.tree_snapshot)}</pre></details>`
+          : '';
+        return `
+          <div class="shot-card">
+            ${img}
+            <div class="shot-cap">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>${esc(c.title)}</strong>
+                <span class="badge ${c.status}">${esc(c.commit)}</span>
+              </div>
+              ${pills ? `<div class="sim-list">${pills}</div>` : ''}
+              ${tree}
+            </div>
+          </div>
+        `;
+      }).join('') + `</div>`;
+
   const url = STATE.setup.preferred_url;
   useHubUrl(url);
   document.getElementById('all-urls').innerHTML = (STATE.setup.all_urls || [])
@@ -452,12 +490,21 @@ async function cancelActiveJob() {
   await fetchState();
 }
 
+async function runAllMatrix() {
+  const r = await fetch('/api/matrix/run', { method: 'POST' });
+  if (r.ok) {
+    await fetchState();
+  }
+}
+
 function switchTab(t) {
   ACTIVE_TAB = t;
   document.getElementById('tab-artifacts').classList.toggle('active', t === 'artifacts');
   document.getElementById('tab-screenshots').classList.toggle('active', t === 'screenshots');
+  document.getElementById('tab-compare').classList.toggle('active', t === 'compare');
   document.getElementById('panel-artifacts').style.display = t === 'artifacts' ? 'block' : 'none';
   document.getElementById('panel-screenshots').style.display = t === 'screenshots' ? 'block' : 'none';
+  document.getElementById('panel-compare').style.display = t === 'compare' ? 'block' : 'none';
 }
 
 function openWorkerModal() { document.getElementById('worker-modal').classList.add('open'); }

@@ -38,5 +38,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check sshdesk (Windows UI Automation host)
-        run: cargo check -p sshdesk --all-targets
+      - name: Check & test sshdesk + sshdesk-probe on Windows
+        run: cargo test -p sshdesk -p sshdesk-probe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & test sshdesk + sshdesk-probe on macOS
+        run: cargo test -p sshdesk -p sshdesk-probe
