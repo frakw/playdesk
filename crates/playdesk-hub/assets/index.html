@@ -131,6 +131,10 @@
   .chip {
     font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 5px;
     background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    transition: border-color .12s, color .12s, background .12s;
+  }
+  .chip.active {
+    border-color: var(--text); color: var(--text); background: var(--surface-3);
   }
 
   .matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
@@ -227,7 +231,19 @@
 <div class="wrap">
   <header>
     <div class="brand">
-      <div class="logo">P</div>
+      <svg width="34" height="34" viewBox="0 0 512 512" style="flex-shrink:0;border-radius:8px" aria-hidden="true">
+        <rect x="16" y="16" width="480" height="480" rx="112" fill="#0d121d" stroke="#27324a" stroke-width="14"/>
+        <rect x="86" y="96" width="340" height="320" rx="40" fill="#131926" stroke="#2f3d59" stroke-width="12"/>
+        <line x1="86" y1="162" x2="426" y2="162" stroke="#27324a" stroke-width="10"/>
+        <line x1="148" y1="214" x2="148" y2="346" stroke="#334568" stroke-width="14" stroke-linecap="round"/>
+        <line x1="148" y1="264" x2="196" y2="264" stroke="#334568" stroke-width="14" stroke-linecap="round"/>
+        <line x1="148" y1="336" x2="196" y2="336" stroke="#334568" stroke-width="14" stroke-linecap="round"/>
+        <rect x="130" y="198" width="36" height="36" rx="10" fill="#22d3ee"/>
+        <rect x="190" y="246" width="36" height="36" rx="10" fill="#3b82f6"/>
+        <rect x="190" y="318" width="36" height="36" rx="10" fill="#8b5cf6"/>
+        <path d="M276 218 L374 282 L276 346 Z" fill="#3b82f6"/>
+        <path d="M276 218 L374 282 L276 282 Z" fill="#38bdf8"/>
+      </svg>
       <div style="min-width:0">
         <h1 id="hub-heading">playdesk-hub</h1>
         <div class="sub" id="git-info">Loading repository state...</div>
@@ -327,6 +343,7 @@
 let STATE = null;
 let ACTIVE_JOB_ID = null;
 let ACTIVE_TAB = 'artifacts';
+let SELECTED_HUB_URL = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -569,13 +586,16 @@ function renderAll() {
         `;
       }).join('') + `</div>`;
 
-  const url = STATE.setup.preferred_url;
-  useHubUrl(url);
-  document.getElementById('all-urls').innerHTML = (STATE.setup.all_urls || [])
-    .map(u => `<span class="chip" style="cursor:pointer" onclick="useHubUrl('${esc(u)}')">${esc(u)}</span>`).join(' ');
+  const urls = STATE.setup.all_urls || [];
+  if (!SELECTED_HUB_URL || (urls.length > 0 && !urls.includes(SELECTED_HUB_URL))) {
+    SELECTED_HUB_URL = STATE.setup.preferred_url;
+  }
+  renderPairingCommands();
 }
 
-function useHubUrl(u) {
+function renderPairingCommands() {
+  if (!STATE) return;
+  const u = SELECTED_HUB_URL || STATE.setup.preferred_url;
   const tok = STATE.setup.token;
   document.getElementById('mac-cmd-fg').textContent =
     `curl -fsSL "${u}/setup/install-mac.sh?token=${tok}&url=${encodeURIComponent(u)}" | bash`;
@@ -583,6 +603,13 @@ function useHubUrl(u) {
     `curl -fsSL "${u}/setup/install-mac.sh?token=${tok}&url=${encodeURIComponent(u)}" | bash -s -- --daemon`;
   document.getElementById('win-cmd').textContent =
     `irm "${u}/setup/win-worker.ps1?token=${tok}" -OutFile win-worker.ps1; .\\win-worker.ps1 -HubUrl "${u}" -Token "${tok}"`;
+  document.getElementById('all-urls').innerHTML = (STATE.setup.all_urls || [])
+    .map(item => `<button type="button" class="chip ${item === u ? 'active' : ''}" style="cursor:pointer" onclick="useHubUrl('${esc(item)}')">${esc(item)}</button>`).join(' ');
+}
+
+function useHubUrl(u) {
+  SELECTED_HUB_URL = u;
+  renderPairingCommands();
 }
 
 async function loadFullLog(id) {
@@ -639,11 +666,36 @@ function switchTab(t) {
 function openWorkerModal() { document.getElementById('worker-modal').classList.add('open'); }
 function closeWorkerModal() { document.getElementById('worker-modal').classList.remove('open'); }
 function copyText(id, btn) {
-  navigator.clipboard.writeText(document.getElementById(id).textContent);
-  if (btn) {
-    const orig = btn.textContent;
-    btn.textContent = 'Copied';
-    setTimeout(() => btn.textContent = orig, 1200);
+  const text = document.getElementById(id).textContent || '';
+  const done = (ok) => {
+    if (!btn) return;
+    const orig = btn.dataset.orig || btn.textContent;
+    btn.dataset.orig = orig;
+    btn.textContent = ok ? 'Copied' : 'Select & Ctrl+C';
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  };
+  const fallbackCopy = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => done(true)).catch(() => done(fallbackCopy()));
+  } else {
+    done(fallbackCopy());
   }
 }
 

@@ -1,4 +1,8 @@
-# playdesk
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Playdesk logo" width="84">
+</p>
+
+<h1 align="center">playdesk</h1>
 
 [Website (playdesk.frakw.work)](https://playdesk.frakw.work) · [繁體中文](README.zh-TW.md)
 
@@ -54,6 +58,20 @@ Measured directly on our Linux (`x86_64`) and disconnected Windows (`x86_64`) te
 | [`crates/playdesk-probe`](crates/playdesk-probe) | Embeddable Rust crate for self-drawn GPU apps (GPUI, egui, Skia): live FPS/p50/p95/p99 frame timing, input latency, custom semantic nodes, and named actions |
 | [`crates/playdesk-hub`](crates/playdesk-hub) | Lightweight `axum` web dashboard with SSE log streaming, 1-click Matrix Run, side-by-side platform screenshot & FPS comparison, and reverse-connecting macOS/Windows workers |
 | [`lab/linux`](lab/linux) & [`lab/android`](lab/android) | Headless Xvfb + AT-SPI Docker lab and KVM Android emulator setup scripts |
+
+---
+
+## 6-Platform Control Plane (`playdesk-hub`)
+
+`playdesk-hub` is a single 2.4 MB Rust (`axum`) web control plane that turns a Linux box plus your MacBook and Windows PC into a private cross-platform build and verification lab:
+
+- **Reverse-connecting workers**: macOS and Windows nodes connect outward with a per-instance Bearer token and strict target allowlist — zero inbound ports needed on your laptops.
+- **One-click Matrix Run**: build Linux, Windows, macOS (`.dmg`), Android (`.apk`), iOS Simulator / `.ipa`, and Web (WASM) concurrently with live SSE log streaming and SHA-256 artifact registry.
+- **Side-by-Side Comparison**: compare platform screenshots, `playdesk-probe` FPS/p95 metrics, memory usage, and accessibility tree snapshots for each commit.
+
+<p align="center">
+  <img src="docs/assets/hub-dashboard.png" alt="playdesk-hub monochrome web dashboard showing Linux, macOS, Windows nodes, 6-platform build matrix, live logs, and side-by-side telemetry" width="900">
+</p>
 
 ---
 

@@ -1,4 +1,8 @@
-# playdesk
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Playdesk logo" width="84">
+</p>
+
+<h1 align="center">playdesk</h1>
 
 [官方網站 (playdesk.frakw.work)](https://playdesk.frakw.work) · [English](README.md)
 
@@ -35,6 +39,20 @@
 2. **`crates/playdesk-probe`**：專為 GPUI / egui / Skia 等自繪 GPU 框架打造的內嵌效能與語意探針，即時輸出 `FPS`、`p50/p95/p99`、輸入延遲、自訂語意樹與具名動作。
 3. **`crates/playdesk-hub`**：TOML 設定驅動的 Rust (`axum`) 網頁控制台（`2.4 MB`），提供 SSE 即時日誌、反向連線 macOS / Windows 建置機、一鍵全平台建置與 **Side-by-Side Comparison** 並排對比。
 4. **`lab/`**：無頭 Linux（Xvfb + AT-SPI）容器與 KVM Android 模擬器腳本。
+
+---
+
+## 6 平台建置與對比中控台（`playdesk-hub`）
+
+`playdesk-hub` 是一個僅 2.4 MB 的 Rust（`axum`）網頁中控伺服器，把一台 Linux 主機加上你自己的 MacBook 與 Windows 電腦串聯成私有全平台建置與驗證實驗室：
+
+- **反向連線遠端建置機**：macOS 與 Windows 節點主動對外連線，採用 Bearer Token 與嚴格任務白名單，筆電免開任何防火牆埠。
+- **一鍵全平台建置矩陣**：同步排程 Linux、Windows、macOS（`.dmg`）、Android（`.apk`）、iOS Simulator／`.ipa` 與 Web（WASM），即時 SSE 串流日誌並提供 SHA-256 產物下載。
+- **並排視覺與效能對比**：在同一頁面並排檢視各平台最新截圖、`playdesk-probe` FPS／p95 幀耗時、記憶體佔用與無障礙樹快照。
+
+<p align="center">
+  <img src="docs/assets/hub-dashboard.png" alt="playdesk-hub 網頁控制台截圖：多節點狀態、6 平台建置矩陣、即時日誌與並排效能數據" width="900">
+</p>
 
 ---
 
