@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="docs/assets/logo.svg" alt="Playdesk logo" width="84">
-</p>
-
-<h1 align="center">playdesk</h1>
+# <img src="docs/assets/logo.svg" alt="Playdesk" width="32" align="absmiddle" /> playdesk
 
 [Website (playdesk.frakw.work)](https://playdesk.frakw.work) · [繁體中文](README.zh-TW.md)
 
-**Playwright for native apps — let an AI agent drive, inspect, measure, and verify Windows, Linux, macOS, and Android apps over plain SSH or ADB, text-first instead of screenshots.**
+**Playwright for native apps — let an AI agent drive, inspect, measure, and verify Windows, Linux, macOS, Android, iOS, and Web apps over plain SSH, ADB, and a 6-platform build lab, text-first instead of screenshots.**
 
 [![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
 [![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
@@ -21,6 +17,23 @@
 ## Real-World Benchmarks (Measured on Playdesk v0.1.0)
 
 Measured directly on our Linux (`x86_64`) and disconnected Windows (`x86_64`) test hosts using stripped LTO release builds:
+
+```text
+LLM Context per Step (Tokens) — ~30x smaller
+Playdesk Probe (tree)      █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok
+Playdesk Win UIA (tree)    ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok
+Screenshot VLM (1080p)     ██████████████████████████████ ~1,600 tok
+
+Inspection Latency (ms) — up to 450x faster
+Playdesk Probe (median)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     5.5 ms
+Playdesk Win UIA           ███████░░░░░░░░░░░░░░░░░░░░░░░     558 ms
+Screenshot + VLM           ██████████████████████████████  ~2,500 ms
+
+Wire Payload per Step (KB) — 380x lighter
+Playdesk Probe (metrics)   ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.12 KB
+Playdesk Win UIA (tree)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.37 KB
+Retina PNG Screenshot      ██████████████████████████████   140.0 KB
+```
 
 | Metric / Capability | Playdesk (Text-First + Probe) | Screenshot-Based Computer-Use |
 | --- | --- | --- |

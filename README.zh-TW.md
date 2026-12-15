@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="docs/assets/logo.svg" alt="Playdesk logo" width="84">
-</p>
-
-<h1 align="center">playdesk</h1>
+# <img src="docs/assets/logo.svg" alt="Playdesk" width="32" align="absmiddle" /> playdesk
 
 [官方網站 (playdesk.frakw.work)](https://playdesk.frakw.work) · [English](README.md)
 
-**給原生 App 用的 Playwright — 讓 AI 代理透過純 SSH 或 ADB，以「結構化文字優先」而非盲猜截圖的方式，統一驅動、量測並驗證 Windows、Linux、macOS 與 Android 原生應用。**
+**給原生 App 用的 Playwright — 讓 AI 代理透過純 SSH 或 ADB，以「結構化文字優先」而非盲猜截圖的方式，統一驅動、量測並驗證 Windows、Linux、macOS、Android、iOS 與 Web 應用。**
 
 [![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
 [![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
@@ -21,6 +17,23 @@
 ## 實機量測數據對比（Playdesk v0.1.0 Release）
 
 於 Linux (`x86_64`) 與無螢幕斷線狀態的 Windows (`x86_64`) 主機以 stripped LTO Release 實測：
+
+```text
+每步消耗 LLM Context (Tokens) — 省約 30 倍
+Playdesk Probe (tree)      █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok
+Playdesk Win UIA (tree)    ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok
+Screenshot VLM (1080p)     ██████████████████████████████ ~1,600 tok
+
+讀取介面延遲 (ms) — 快達 450 倍
+Playdesk Probe (median)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     5.5 ms
+Playdesk Win UIA           ███████░░░░░░░░░░░░░░░░░░░░░░░     558 ms
+Screenshot + VLM           ██████████████████████████████  ~2,500 ms
+
+每步傳輸資料量 (KB) — 輕 380 倍
+Playdesk Probe (metrics)   ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.12 KB
+Playdesk Win UIA (tree)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.37 KB
+Retina PNG Screenshot      ██████████████████████████████   140.0 KB
+```
 
 | 比較項目 | Playdesk（文字優先 + 內嵌探針） | 傳統截圖式 Computer-Use |
 | :--- | :--- | :--- |
