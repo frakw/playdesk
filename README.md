@@ -132,7 +132,7 @@ cp crates/playdesk-hub/playdesk-hub.example.toml playdesk-hub.toml
 PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 ```
 
-Open `http://<hub-ip>:8080`, click **+ Pair Remote Worker** to attach macOS and Windows nodes, and click **▶ Run All Online Platforms** to view side-by-side screenshots, FPS/p95 metrics, and accessibility tree snapshots.
+Open `http://<hub-ip>:8080`, click **+ Pair Remote Worker** to attach macOS and Windows nodes, and click **Run All Online Platforms** to view side-by-side screenshots, FPS/p95 metrics, and accessibility tree snapshots.
 
 ---
 

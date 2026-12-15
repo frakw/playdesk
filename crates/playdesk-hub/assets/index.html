@@ -3,193 +3,286 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>playdesk-hub · Cross-Platform Build &amp; Device Lab</title>
+<title>playdesk-hub · Build &amp; Device Lab</title>
 <style>
   :root {
-    --bg: #0c0e14;
-    --surface: #141822;
-    --surface-2: #1b2130;
-    --border: #262f42;
-    --text: #e6ebf5;
-    --muted: #8b97b0;
-    --accent: #3b82f6;
+    --bg: #09090b;
+    --surface: #111114;
+    --surface-2: #18181b;
+    --surface-3: #222226;
+    --border: #27272a;
+    --border-strong: #3f3f46;
+    --text: #fafafa;
+    --text-2: #d4d4d8;
+    --muted: #71717a;
+    --accent: #e4e4e7;
+    --accent-fg: #09090b;
     --ok: #22c55e;
-    --warn: #f59e0b;
+    --warn: #eab308;
     --err: #ef4444;
-    --radius: 12px;
+    --info: #3b82f6;
+    --radius: 10px;
     --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+    font-family: var(--sans);
+    font-size: 14px;
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1380px; margin: 0 auto; padding: 20px 24px 48px; }
+  .wrap { max-width: 1360px; margin: 0 auto; padding: 20px 24px 56px; }
+
   header {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 16px; flex-wrap: wrap; margin-bottom: 22px;
-    padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    gap: 16px; flex-wrap: wrap;
+    padding-bottom: 18px; margin-bottom: 24px;
+    border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .logo {
-    width: 38px; height: 38px; border-radius: 10px;
-    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-    display: grid; place-items: center; font-weight: 800; font-size: 18px;
+    width: 34px; height: 34px; border-radius: 8px;
+    background: var(--text); color: var(--bg);
+    display: grid; place-items: center; font-weight: 800; font-size: 15px;
+    flex-shrink: 0; letter-spacing: -.03em;
   }
-  h1 { margin: 0; font-size: 20px; font-weight: 700; }
-  .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
-  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+  .sub {
+    font-size: 12px; color: var(--muted); font-family: var(--mono);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 640px;
+  }
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
   .pill {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border-radius: 999px; font-size: 12px;
-    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2);
+    white-space: nowrap; flex-shrink: 0;
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-  .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
   .dot.err { background: var(--err); }
-  .btn {
-    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-    padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
-    cursor: pointer; transition: .15s; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
-  }
-  .btn:hover { border-color: var(--accent); background: #222a3d; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { filter: brightness(1.1); }
-  .btn.danger { background: rgba(239,68,68,.15); border-color: var(--err); color: #fca5a5; }
-  .btn.sm { padding: 4px 10px; font-size: 12px; }
 
-  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 22px 0 12px; }
-  .grid-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  .btn {
+    background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: background .12s, border-color .12s, color .12s;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    white-space: nowrap; font-family: inherit;
+  }
+  .btn:hover { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+  .btn.primary:hover { background: #ffffff; border-color: #ffffff; color: #000000; }
+  .btn.danger { background: rgba(239,68,68,.1); border-color: rgba(239,68,68,.35); color: #fca5a5; }
+  .btn.danger:hover { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.55); }
+  .btn:disabled { opacity: .4; cursor: not-allowed; pointer-events: none; }
+
+  .sec-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin: 28px 0 12px;
+  }
+  h2 {
+    margin: 0; font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: .08em; color: var(--muted);
+  }
+
+  .grid-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 16px;
   }
-  .node-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-  .node-title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
-  .kv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 12px; font-size: 12px; }
-  .kv .k { color: var(--muted); font-size: 11px; }
-  .kv .v { font-family: var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    margin-bottom: 14px;
+  }
+  .node-title {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+    font-weight: 600; font-size: 14px;
+  }
+  .node-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .os-tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-family: var(--mono); font-size: 10px; font-weight: 600; letter-spacing: .04em;
+    text-transform: uppercase; padding: 2px 6px; border-radius: 5px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    flex-shrink: 0;
+  }
+  .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+  .kv { min-width: 0; }
+  .kv .k { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .kv .v {
+    font-family: var(--mono); font-size: 12px; color: var(--text-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
 
-  .matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .sim-details { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+  .sim-details summary {
+    cursor: pointer; font-size: 11px; font-family: var(--mono); color: var(--muted);
+    user-select: none; list-style: none; display: flex; justify-content: space-between;
+  }
+  .sim-details summary::-webkit-details-marker { display: none; }
+  .sim-details summary:hover { color: var(--text-2); }
+  .sim-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 5px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+
+  .matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
   .target-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 14px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+    transition: border-color .12s;
   }
+  .target-card:hover { border-color: var(--border-strong); }
   .target-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .target-name { font-weight: 700; font-size: 14px; }
-  .target-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .target-name { font-weight: 600; font-size: 14px; color: var(--text); }
+  .target-desc { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+  .target-meta {
+    font-size: 11px; color: var(--muted); font-family: var(--mono);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .target-actions { display: flex; gap: 6px; margin-top: 10px; }
+
   .badge {
-    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
-    background: var(--surface-2); color: var(--muted); white-space: nowrap;
+    font-size: 11px; font-weight: 500; font-family: var(--mono);
+    padding: 2px 7px; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    white-space: nowrap; flex-shrink: 0;
   }
-  .badge.success { background: rgba(34,197,94,.16); color: #86efac; }
-  .badge.running { background: rgba(245,158,11,.18); color: #fcd34d; }
-  .badge.queued { background: rgba(59,130,246,.18); color: #93c5fd; }
-  .badge.failed { background: rgba(239,68,68,.18); color: #fca5a5; }
-  .badge.cancelled { background: rgba(139,151,176,.16); color: var(--muted); }
-  .target-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .badge.success { background: rgba(34,197,94,.1); border-color: rgba(34,197,94,.28); color: #86efac; }
+  .badge.running { background: rgba(234,179,8,.1); border-color: rgba(234,179,8,.3); color: #fde047; }
+  .badge.queued { background: rgba(59,130,246,.1); border-color: rgba(59,130,246,.3); color: #93c5fd; }
+  .badge.failed { background: rgba(239,68,68,.1); border-color: rgba(239,68,68,.3); color: #fca5a5; }
+  .badge.cancelled { background: var(--surface-2); color: var(--muted); }
 
-  .split { display: grid; grid-template-columns: 360px 1fr; gap: 14px; }
+  .split { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 12px; }
   @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
-  .job-list { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow-y: auto; }
+  .job-list { display: flex; flex-direction: column; gap: 6px; max-height: 440px; overflow-y: auto; }
   .job-row {
-    padding: 10px 12px; border-radius: 10px; background: var(--surface-2);
-    border: 1px solid transparent; cursor: pointer; transition: .12s;
+    padding: 10px 12px; border-radius: 8px; background: var(--surface-2);
+    border: 1px solid transparent; cursor: pointer; transition: border-color .12s, background .12s;
   }
-  .job-row:hover { border-color: var(--border); }
-  .job-row.active { border-color: var(--accent); background: #1e2840; }
-  .job-row-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-  .job-row-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 4px; }
+  .job-row:hover { border-color: var(--border-strong); }
+  .job-row.active { border-color: var(--text-2); background: var(--surface-3); }
+  .job-row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .job-row-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-row-sub {
+    font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 4px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
 
-  .term-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
+  .term-head {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 10px; gap: 10px; flex-wrap: wrap;
+  }
+  .term-title { font-size: 13px; font-weight: 600; font-family: var(--mono); }
   .terminal {
-    background: #07090d; border: 1px solid var(--border); border-radius: 10px;
+    background: #050507; border: 1px solid var(--border); border-radius: 8px;
     padding: 12px 14px; font-family: var(--mono); font-size: 12px; line-height: 1.55;
-    color: #d6deeb; height: 390px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    color: #d4d4d8; height: 396px; overflow: auto; white-space: pre-wrap; word-break: break-word;
   }
 
-  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
-  .tab { padding: 6px 14px; border-radius: 8px; font-size: 13px; cursor: pointer; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
-  .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .tab {
+    padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+    background: transparent; color: var(--muted); border: 1px solid transparent; font-family: inherit;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  tr:last-child td { border-bottom: none; }
+  th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
   .mono { font-family: var(--mono); font-size: 12px; }
-  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
-  .shot-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  .shot-card img { width: 100%; height: 260px; object-fit: contain; background: #000; display: block; }
-  .shot-cap { padding: 8px 10px; font-size: 12px; color: var(--muted); }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+  .shot-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .shot-card img { width: 100%; height: 240px; object-fit: contain; background: #000; display: block; }
+  .shot-cap { padding: 10px 12px; font-size: 12px; color: var(--muted); }
 
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,.7);
+    position: fixed; inset: 0; background: rgba(0,0,0,.72);
     display: none; place-items: center; z-index: 50; padding: 16px;
   }
   .modal-bg.open { display: grid; }
   .modal {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    max-width: 760px; width: 100%; padding: 22px; max-height: 90vh; overflow-y: auto;
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
+    max-width: 740px; width: 100%; padding: 22px; max-height: 90vh; overflow-y: auto;
   }
   .codebox {
-    background: #07090d; border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; font-family: var(--mono); font-size: 12px;
-    overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 8px 0 14px;
+    background: #050507; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 12px; color: var(--text-2);
+    overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 8px 0 12px;
   }
-  .sim-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .sim-chip { font-size: 11px; padding: 2px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+  .icon { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="brand">
-      <div class="logo">S</div>
-      <div>
-        <h1>playdesk-hub</h1>
-        <div class="sub" id="git-info">Loading...</div>
+      <div class="logo">P</div>
+      <div style="min-width:0">
+        <h1 id="hub-heading">playdesk-hub</h1>
+        <div class="sub" id="git-info">Loading repository state...</div>
       </div>
     </div>
     <div class="header-right">
-      <span class="pill"><span class="dot" id="sse-dot"></span><span id="sse-label">Connecting...</span></span>
-      <a class="btn sm" id="web-preview-btn" href="/web-preview/" target="_blank" style="display:none">Open Web Preview ↗</a>
-      <button class="btn primary sm" onclick="openWorkerModal()">+ Pair Remote Worker</button>
+      <span class="pill"><span class="dot" id="sse-dot"></span><span id="sse-label">Connecting</span></span>
+      <a class="btn" id="web-preview-btn" href="/web-preview/" target="_blank" style="display:none">
+        <span>Web Preview</span>
+        <svg class="icon" viewBox="0 0 24 24"><path d="M7 17L17 7M9 7h8v8"/></svg>
+      </a>
+      <button class="btn primary" onclick="openWorkerModal()">Pair Worker</button>
     </div>
   </header>
 
-  <h2>Build &amp; Device Nodes</h2>
+  <div class="sec-bar" style="margin-top:0">
+    <h2>Nodes</h2>
+  </div>
   <div class="grid-nodes" id="nodes-grid"></div>
 
-  <div style="display:flex;justify-content:space-between;align-items:center;margin:22px 0 12px">
-    <h2 style="margin:0">Build Matrix</h2>
-    <button class="btn primary sm" onclick="runAllMatrix()">▶ Run All Online Platforms</button>
+  <div class="sec-bar">
+    <h2>Build Matrix</h2>
+    <button class="btn" id="matrix-all-btn" onclick="runAllMatrix()">Run All Online</button>
   </div>
   <div class="matrix" id="matrix-grid"></div>
 
-  <h2>Job Queue &amp; Live Logs</h2>
+  <div class="sec-bar">
+    <h2>Jobs &amp; Logs</h2>
+  </div>
   <div class="split">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <strong style="font-size:14px">Recent Jobs</strong>
-        <span style="font-size:12px;color:var(--muted)" id="job-count">0</span>
+        <strong style="font-size:13px;font-weight:600">Recent Jobs</strong>
+        <span class="mono" style="color:var(--muted)" id="job-count">0</span>
       </div>
       <div class="job-list" id="job-list"></div>
     </div>
     <div class="card">
       <div class="term-head">
-        <div>
-          <strong id="log-title">Select a job to stream logs</strong>
-          <span class="badge" id="log-status" style="margin-left:8px;display:none"></span>
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <span class="term-title" id="log-title">Select a job to inspect logs</span>
+          <span class="badge" id="log-status" style="display:none"></span>
         </div>
-        <button class="btn danger sm" id="cancel-btn" style="display:none" onclick="cancelActiveJob()">Cancel Job</button>
+        <div style="display:flex;gap:6px">
+          <a class="btn" id="raw-log-btn" href="#" target="_blank" style="display:none">Raw Log</a>
+          <button class="btn danger" id="cancel-btn" style="display:none" onclick="cancelActiveJob()">Cancel</button>
+        </div>
       </div>
       <div class="terminal" id="terminal">No output yet.</div>
     </div>
   </div>
 
-  <h2>Artifacts, Screenshots &amp; Side-by-Side Comparison</h2>
+  <div class="sec-bar">
+    <h2>Outputs</h2>
+  </div>
   <div class="card">
     <div class="tabs">
       <button class="tab active" id="tab-artifacts" onclick="switchTab('artifacts')">Artifacts</button>
@@ -204,31 +297,29 @@
 
 <div class="modal-bg" id="worker-modal" onclick="if(event.target===this)closeWorkerModal()">
   <div class="modal">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3 style="margin:0">Pair Remote Worker (macOS / Windows)</h3>
-      <button class="btn sm" onclick="closeWorkerModal()">Close</button>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h3 style="margin:0;font-size:15px;font-weight:600">Pair Remote Worker</h3>
+      <button class="btn" onclick="closeWorkerModal()">Close</button>
     </div>
     <p style="font-size:13px;color:var(--muted);margin-top:0">
-      Workers connect outward to this hub using a per-instance Bearer token (no inbound ports required on the worker machine) and enforce a strict target allowlist.
+      Remote workers connect outward to this hub over HTTP/HTTPS with a Bearer token (no inbound ports required on the worker machine) and enforce a strict target allowlist.
     </p>
-    <div style="margin-bottom:12px">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:4px">Hub URL:</div>
-      <div id="all-urls" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+    <div style="margin-bottom:14px">
+      <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Hub Endpoint</div>
+      <div id="all-urls" style="display:flex;gap:6px;flex-wrap:wrap"></div>
     </div>
 
-    <strong>macOS — Foreground test (Ctrl+C to stop)</strong>
+    <div style="font-size:12px;font-weight:600;margin-top:12px">macOS — Foreground Session</div>
     <div class="codebox" id="mac-cmd-fg"></div>
-    <button class="btn sm" onclick="copyText('mac-cmd-fg')">Copy macOS foreground</button>
+    <button class="btn" onclick="copyText('mac-cmd-fg', this)">Copy</button>
 
-    <div style="height:14px"></div>
-    <strong>macOS — Background LaunchAgent (auto-reconnects after sleep/reboot)</strong>
+    <div style="font-size:12px;font-weight:600;margin-top:16px">macOS — Background LaunchAgent</div>
     <div class="codebox" id="mac-cmd-bg"></div>
-    <button class="btn primary sm" onclick="copyText('mac-cmd-bg')">Copy macOS daemon</button>
+    <button class="btn primary" onclick="copyText('mac-cmd-bg', this)">Copy Daemon Command</button>
 
-    <div style="height:18px"></div>
-    <strong>Windows — PowerShell Worker</strong>
+    <div style="font-size:12px;font-weight:600;margin-top:16px">Windows — PowerShell Worker</div>
     <div class="codebox" id="win-cmd"></div>
-    <button class="btn sm" onclick="copyText('win-cmd')">Copy Windows command</button>
+    <button class="btn" onclick="copyText('win-cmd', this)">Copy</button>
   </div>
 </div>
 
@@ -239,6 +330,10 @@ let ACTIVE_TAB = 'artifacts';
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtGb(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(1) : '?';
 }
 function fmtBytes(n) {
   if (!n) return '0 B';
@@ -251,6 +346,22 @@ function fmtDur(s) {
   if (s == null) return '';
   if (s < 60) return `${s.toFixed(1)}s`;
   return `${Math.floor(s/60)}m ${Math.round(s%60)}s`;
+}
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function osIcon(os) {
+  if (os === 'macos') {
+    return '<svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>';
+  }
+  if (os === 'windows') {
+    return '<svg class="icon" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>';
+  }
+  return '<svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>';
 }
 
 async function fetchState() {
@@ -268,21 +379,26 @@ function renderAll() {
   const loc = STATE.local;
   const proj = STATE.project_name || 'playdesk';
   document.title = `playdesk-hub · ${proj}`;
+  document.getElementById('hub-heading').textContent = `${proj} · Build & Device Lab`;
   document.getElementById('git-info').textContent =
-    `${proj} · ${loc.git_branch} @ ${loc.git_commit}${loc.git_subject ? ' — ' + loc.git_subject : ''}`;
+    `${loc.git_branch} @ ${loc.git_commit}${loc.git_subject ? ' — ' + loc.git_subject : ''}`;
   document.getElementById('web-preview-btn').style.display = loc.web_preview_ready ? 'inline-flex' : 'none';
 
   const nodes = [];
   nodes.push(`
     <div class="card">
       <div class="node-head">
-        <div class="node-title">🐧 ${esc(loc.hostname)} <span class="badge success">Hub</span></div>
+        <div class="node-title">
+          ${osIcon('linux')}
+          <span class="node-name">${esc(loc.hostname)}</span>
+          <span class="os-tag">Hub</span>
+        </div>
         <span class="pill"><span class="dot ok"></span>Online</span>
       </div>
       <div class="kv-grid">
         <div class="kv"><div class="k">CPU Load</div><div class="v">${esc(loc.cpu_load)}</div></div>
-        <div class="kv"><div class="k">Memory</div><div class="v">${loc.mem_used_gb} / ${loc.mem_total_gb} GB</div></div>
-        <div class="kv"><div class="k">Disk Free</div><div class="v">${loc.disk_free_gb} GB</div></div>
+        <div class="kv"><div class="k">Memory</div><div class="v">${fmtGb(loc.mem_used_gb)} / ${fmtGb(loc.mem_total_gb)} GB</div></div>
+        <div class="kv"><div class="k">Disk Free</div><div class="v">${fmtGb(loc.disk_free_gb)} GB</div></div>
         <div class="kv"><div class="k">Android Emulator</div><div class="v">${esc(loc.emulator_status)}</div></div>
       </div>
     </div>
@@ -292,13 +408,13 @@ function renderAll() {
     nodes.push(`
       <div class="card" style="border-style:dashed">
         <div class="node-head">
-          <div class="node-title">Remote Workers</div>
-          <span class="pill"><span class="dot"></span>None connected</span>
+          <div class="node-title">${osIcon('macos')}<span class="node-name">Remote Workers</span></div>
+          <span class="pill"><span class="dot"></span>Disconnected</span>
         </div>
-        <p style="font-size:13px;color:var(--muted);margin:6px 0 12px">
+        <p style="font-size:12px;color:var(--muted);margin:0 0 12px">
           Connect a macOS or Windows machine to build native .dmg, .exe, iOS Simulator, and .ipa targets from this dashboard.
         </p>
-        <button class="btn primary sm" onclick="openWorkerModal()">View Pairing Commands</button>
+        <button class="btn primary" onclick="openWorkerModal()">View Pairing Commands</button>
       </div>
     `);
   } else {
@@ -306,25 +422,36 @@ function renderAll() {
       const t = w.telemetry || {};
       const dotCls = w.online ? (w.status === 'busy' ? 'warn' : 'ok') : 'err';
       const stText = w.online ? (w.status === 'busy' ? 'Building' : 'Idle') : 'Offline';
-      const batt = t.battery_pct != null ? `${t.battery_pct}% ${t.battery_charging ? '⚡' : '🔋'}` : '—';
-      const mem = t.mem_total_gb ? `${t.mem_used_gb ?? '?'} / ${t.mem_total_gb} GB` : '—';
-      const sims = (t.simulators || []).map(s => `<span class="sim-chip">${esc(s)}</span>`).join('');
-      const icon = w.os === 'windows' ? '🪟' : (w.os === 'macos' ? '🍎' : '🐧');
-      const extraLabel = w.os === 'windows' ? 'Rust / MSVC' : 'Xcode';
-      const extraVal = w.os === 'windows' ? (t.rust_version || 'MSVC') : (t.xcode_version || '—');
+      const batt = t.battery_pct != null ? `${Math.round(t.battery_pct)}%${t.battery_charging ? ' (AC)' : ''}` : 'N/A';
+      const mem = t.mem_total_gb ? `${fmtGb(t.mem_used_gb)} / ${fmtGb(t.mem_total_gb)} GB` : 'N/A';
+      const disk = t.disk_free_gb != null ? `${fmtGb(t.disk_free_gb)} GB free` : 'N/A';
+      const sims = t.simulators || [];
+      const extraLabel = w.os === 'windows' ? 'Toolchain' : 'Xcode';
+      const extraVal = w.os === 'windows' ? (t.rust_version || 'MSVC') : (t.xcode_version || 'Not installed');
+      const osChip = `${w.os}/${w.arch}`;
+      const simBlock = sims.length > 0 ? `
+        <details class="sim-details">
+          <summary><span>iOS Simulators (${sims.length})</span><span>Toggle</span></summary>
+          <div class="sim-list">${sims.map(s => `<span class="chip">${esc(s)}</span>`).join('')}</div>
+        </details>
+      ` : '';
       nodes.push(`
         <div class="card">
           <div class="node-head">
-            <div class="node-title">${icon} ${esc(w.name)} <span class="badge">${esc(w.arch)}</span></div>
+            <div class="node-title">
+              ${osIcon(w.os)}
+              <span class="node-name" title="${esc(w.name)}">${esc(w.name)}</span>
+              <span class="os-tag">${esc(osChip)}</span>
+            </div>
             <span class="pill"><span class="dot ${dotCls}"></span>${stText}</span>
           </div>
           <div class="kv-grid">
-            <div class="kv"><div class="k">Chip / OS</div><div class="v">${esc(t.chip || w.arch)} · ${esc(t.os_version || w.os)}</div></div>
-            <div class="kv"><div class="k">Memory / Disk</div><div class="v">${mem} · ${t.disk_free_gb ?? '?'} GB free</div></div>
-            <div class="kv"><div class="k">${extraLabel}</div><div class="v">${esc(extraVal)}</div></div>
-            <div class="kv"><div class="k">Battery / Rust</div><div class="v">${batt} · ${esc((t.rust_version || '—').split(' ').slice(0,2).join(' '))}</div></div>
+            <div class="kv"><div class="k">System / CPU</div><div class="v" title="${esc((t.os_version || w.os) + ' · ' + (t.chip || w.arch))}">${esc(t.os_version || w.os)} · ${esc(t.chip || w.arch)}</div></div>
+            <div class="kv"><div class="k">${extraLabel}</div><div class="v" title="${esc(extraVal)}">${esc(extraVal)}</div></div>
+            <div class="kv"><div class="k">Memory / Disk</div><div class="v">${mem} · ${disk}</div></div>
+            <div class="kv"><div class="k">Power / Heartbeat</div><div class="v">${batt}${w.last_seen ? ' · ' + fmtTime(w.last_seen) : ''}</div></div>
           </div>
-          ${sims ? `<div class="sim-list">${sims}</div>` : ''}
+          ${simBlock}
         </div>
       `);
     }
@@ -336,10 +463,8 @@ function renderAll() {
   document.getElementById('matrix-grid').innerHTML = STATE.targets.map(t => {
     const lat = STATE.latest_by_target[t.id];
     const st = lat ? lat.status : '';
-    const needMac = t.runner === 'macos' && !macOnline;
-    const needWin = t.runner === 'windows' && !winOnline;
-    const offline = needMac || needWin;
-    const runnerTag = t.runner === 'macos' ? '🍎 Mac' : (t.runner === 'windows' ? '🪟 Win' : '🐧 Local');
+    const offline = (t.runner === 'macos' && !macOnline) || (t.runner === 'windows' && !winOnline);
+    const runnerTag = t.runner.toUpperCase();
     const btnText = st === 'running' ? 'Running...' : (offline ? 'Worker Offline' : 'Run');
     return `
       <div class="target-card">
@@ -351,26 +476,26 @@ function renderAll() {
           <div class="target-desc">${esc(t.description)}</div>
         </div>
         <div>
-          <div class="target-meta">${lat ? `${esc(lat.commit)} · ${fmtDur(lat.duration_secs)} ${esc(lat.summary || '')}` : 'Not run yet'}</div>
-          <div style="margin-top:8px;display:flex;gap:6px">
-            <button class="btn primary sm" style="flex:1;justify-content:center" ${offline ? 'disabled style="opacity:.45;cursor:not-allowed"' : ''} onclick="triggerBuild('${esc(t.id)}')">${btnText}</button>
-            ${lat ? `<button class="btn sm" onclick="selectJob('${esc(lat.job_id)}')">Logs</button>` : ''}
+          <div class="target-meta" title="${esc(lat ? (lat.summary || '') : '')}">${lat ? `${esc(lat.commit)} · ${fmtDur(lat.duration_secs)} ${esc(lat.summary || '')}` : `Runner: ${runnerTag}`}</div>
+          <div class="target-actions">
+            <button class="btn primary" style="flex:1;justify-content:center" ${offline ? 'disabled' : ''} onclick="triggerBuild('${esc(t.id)}')">${btnText}</button>
+            ${lat ? `<button class="btn" onclick="selectJob('${esc(lat.job_id)}')">Logs</button>` : ''}
           </div>
         </div>
       </div>
     `;
   }).join('');
 
-  document.getElementById('job-count').textContent = `${STATE.jobs.length}`;
+  document.getElementById('job-count').textContent = `${STATE.jobs.length} total`;
   document.getElementById('job-list').innerHTML = STATE.jobs.length === 0
-    ? '<div style="color:var(--muted);font-size:13px">No jobs yet. Trigger a build above.</div>'
+    ? '<div style="color:var(--muted);font-size:12px">No jobs yet. Trigger a build from the matrix above.</div>'
     : STATE.jobs.map(j => `
       <div class="job-row ${j.id === ACTIVE_JOB_ID ? 'active' : ''}" onclick="selectJob('${esc(j.id)}')">
         <div class="job-row-top">
-          <strong style="font-size:13px">${esc(j.title)}</strong>
+          <span class="job-row-title">${esc(j.title)}</span>
           <span class="badge ${j.status}">${j.status}</span>
         </div>
-        <div class="job-row-sub">${esc(j.commit)} · ${fmtDur(j.duration_secs) || 'running'} · ${esc(j.summary || '')}</div>
+        <div class="job-row-sub">${esc(j.commit)} · ${fmtDur(j.duration_secs) || 'running'} · ${esc(j.worker_id || j.runner)}</div>
       </div>
     `).join('');
 
@@ -381,35 +506,39 @@ function renderAll() {
     bs.style.display = 'inline-block';
     bs.className = `badge ${cur.status}`;
     bs.textContent = cur.status;
+    const rawBtn = document.getElementById('raw-log-btn');
+    rawBtn.style.display = 'inline-flex';
+    rawBtn.href = `/api/jobs/${encodeURIComponent(cur.id)}/log`;
     document.getElementById('cancel-btn').style.display =
       (cur.status === 'running' || cur.status === 'queued') ? 'inline-flex' : 'none';
   }
 
   document.getElementById('panel-artifacts').innerHTML = STATE.artifacts.length === 0
-    ? '<div style="color:var(--muted);font-size:13px">No artifacts uploaded yet.</div>'
-    : `<table><thead><tr><th>File</th><th>Target</th><th>Size</th><th>SHA-256</th><th></th></tr></thead><tbody>` +
+    ? '<div style="color:var(--muted);font-size:12px">No artifacts uploaded yet.</div>'
+    : `<table><thead><tr><th>File</th><th>Target</th><th>Size</th><th>SHA-256</th><th>Created</th><th></th></tr></thead><tbody>` +
       STATE.artifacts.map(a => `
         <tr>
           <td class="mono">${esc(a.name)}</td>
           <td><span class="badge">${esc(a.target)}</span></td>
           <td class="mono">${fmtBytes(a.size)}</td>
           <td class="mono" title="${esc(a.sha256)}">${esc(a.sha256.slice(0, 12))}...</td>
-          <td><a class="btn sm" href="/api/artifacts/${encodeURIComponent(a.name)}" download>Download</a></td>
+          <td class="mono" style="color:var(--muted)">${fmtTime(a.created_at)}</td>
+          <td style="text-align:right"><a class="btn" href="/api/artifacts/${encodeURIComponent(a.name)}" download>Download</a></td>
         </tr>
       `).join('') + `</tbody></table>`;
 
   document.getElementById('panel-screenshots').innerHTML = STATE.screenshots.length === 0
-    ? '<div style="color:var(--muted);font-size:13px">No screenshots yet.</div>'
+    ? '<div style="color:var(--muted);font-size:12px">No screenshots captured yet.</div>'
     : `<div class="gallery">` + STATE.screenshots.map(s => `
         <a class="shot-card" href="/api/screenshots/${encodeURIComponent(s.name)}" target="_blank" style="text-decoration:none">
           <img src="/api/screenshots/${encodeURIComponent(s.name)}" alt="${esc(s.label)}">
-          <div class="shot-cap"><strong>${esc(s.target)}</strong> · ${esc(s.label)}</div>
+          <div class="shot-cap"><strong style="color:var(--text)">${esc(s.target)}</strong> · ${esc(s.label)}</div>
         </a>
       `).join('') + `</div>`;
 
   const cmp = STATE.comparison || [];
   document.getElementById('panel-compare').innerHTML = cmp.length === 0
-    ? '<div style="color:var(--muted);font-size:13px">Run builds or upload metrics via <code>POST /api/worker/jobs/{id}/metrics</code> to compare platforms side-by-side.</div>'
+    ? '<div style="color:var(--muted);font-size:12px">Run builds or post metrics via <code>POST /api/worker/jobs/{id}/metrics</code> to compare platforms side-by-side.</div>'
     : `<div class="gallery">` + cmp.map(c => {
         const m = c.metrics || {};
         const pills = [
@@ -418,19 +547,19 @@ function renderAll() {
           m.dropped != null ? `dropped ${m.dropped}` : null,
           m.mem_mb != null ? `RAM ${m.mem_mb} MB` : null,
           m.startup_ms != null ? `boot ${m.startup_ms}ms` : null,
-        ].filter(Boolean).map(x => `<span class="sim-chip">${esc(x)}</span>`).join('');
+        ].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('');
         const img = c.screenshot
           ? `<a href="/api/screenshots/${encodeURIComponent(c.screenshot)}" target="_blank"><img src="/api/screenshots/${encodeURIComponent(c.screenshot)}" alt="${esc(c.target)}"></a>`
-          : `<div style="height:140px;display:grid;place-items:center;background:#07090d;color:var(--muted);font-size:12px">No screenshot</div>`;
+          : `<div style="height:140px;display:grid;place-items:center;background:#050507;color:var(--muted);font-size:12px">No screenshot</div>`;
         const tree = m.tree_snapshot
-          ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Accessibility tree snapshot</summary><pre class="codebox" style="max-height:180px;overflow:auto;font-size:11px">${esc(m.tree_snapshot)}</pre></details>`
+          ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11px;color:var(--text-2)">Accessibility tree snapshot</summary><pre class="codebox" style="max-height:180px;overflow:auto;font-size:11px">${esc(m.tree_snapshot)}</pre></details>`
           : '';
         return `
           <div class="shot-card">
             ${img}
             <div class="shot-cap">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <strong>${esc(c.title)}</strong>
+                <strong style="color:var(--text)">${esc(c.title)}</strong>
                 <span class="badge ${c.status}">${esc(c.commit)}</span>
               </div>
               ${pills ? `<div class="sim-list">${pills}</div>` : ''}
@@ -443,7 +572,7 @@ function renderAll() {
   const url = STATE.setup.preferred_url;
   useHubUrl(url);
   document.getElementById('all-urls').innerHTML = (STATE.setup.all_urls || [])
-    .map(u => `<span class="sim-chip" style="cursor:pointer" onclick="useHubUrl('${esc(u)}')">${esc(u)}</span>`).join(' ');
+    .map(u => `<span class="chip" style="cursor:pointer" onclick="useHubUrl('${esc(u)}')">${esc(u)}</span>`).join(' ');
 }
 
 function useHubUrl(u) {
@@ -484,17 +613,17 @@ async function triggerBuild(target) {
   }
 }
 
-async function cancelActiveJob() {
-  if (!ACTIVE_JOB_ID) return;
-  await fetch(`/api/jobs/${encodeURIComponent(ACTIVE_JOB_ID)}/cancel`, { method: 'POST' });
-  await fetchState();
-}
-
 async function runAllMatrix() {
   const r = await fetch('/api/matrix/run', { method: 'POST' });
   if (r.ok) {
     await fetchState();
   }
+}
+
+async function cancelActiveJob() {
+  if (!ACTIVE_JOB_ID) return;
+  await fetch(`/api/jobs/${encodeURIComponent(ACTIVE_JOB_ID)}/cancel`, { method: 'POST' });
+  await fetchState();
 }
 
 function switchTab(t) {
@@ -509,15 +638,20 @@ function switchTab(t) {
 
 function openWorkerModal() { document.getElementById('worker-modal').classList.add('open'); }
 function closeWorkerModal() { document.getElementById('worker-modal').classList.remove('open'); }
-function copyText(id) {
+function copyText(id, btn) {
   navigator.clipboard.writeText(document.getElementById(id).textContent);
+  if (btn) {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => btn.textContent = orig, 1200);
+  }
 }
 
 function connectSse() {
   const es = new EventSource('/api/events');
   es.onopen = () => {
     document.getElementById('sse-dot').className = 'dot ok';
-    document.getElementById('sse-label').textContent = 'Live';
+    document.getElementById('sse-label').textContent = 'Connected';
   };
   es.onmessage = (e) => {
     try {
@@ -536,7 +670,7 @@ function connectSse() {
   };
   es.onerror = () => {
     document.getElementById('sse-dot').className = 'dot err';
-    document.getElementById('sse-label').textContent = 'Reconnecting...';
+    document.getElementById('sse-label').textContent = 'Reconnecting';
   };
 }
 
