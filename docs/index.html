@@ -93,7 +93,14 @@
   .lead {
     margin: 0 auto 28px; max-width: 680px; font-size: 18px; color: var(--muted);
   }
-  .cta-row { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-bottom: 42px; }
+  .cta-row { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
+  .plat-strip { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-bottom: 36px; }
+  .plat-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-family: var(--mono);
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  }
+  .plat-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); }
   .demo-frame {
     border-radius: 16px; overflow: hidden;
     border: 1px solid var(--border);
@@ -206,6 +213,14 @@
       <a class="btn primary" href="https://github.com/frakw/playdesk/releases" target="_blank" data-i18n="cta_dl">Download v0.1.0</a>
       <a class="btn" href="https://github.com/frakw/playdesk" target="_blank">GitHub</a>
       <a class="btn" href="#quickstart" data-i18n="cta_qs">Quick Start</a>
+    </div>
+    <div class="plat-strip" aria-label="Supported platforms">
+      <span class="plat-pill"><span class="plat-dot" style="background:#e4e4e7"></span>Linux</span>
+      <span class="plat-pill"><span class="plat-dot" style="background:#38bdf8"></span>Windows</span>
+      <span class="plat-pill"><span class="plat-dot" style="background:#d4d4d8"></span>macOS</span>
+      <span class="plat-pill"><span class="plat-dot" style="background:#4ade80"></span>Android</span>
+      <span class="plat-pill"><span class="plat-dot" style="background:#93c5fd"></span>iOS</span>
+      <span class="plat-pill"><span class="plat-dot" style="background:#a78bfa"></span>Web (WASM)</span>
     </div>
     <div class="demo-frame">
       <img src="assets/demo.gif" alt="Playdesk driving Windows, Android, and live FPS telemetry from CLI and MCP">
@@ -359,7 +374,10 @@
   <section id="features">
     <div class="sec-head">
       <h2 data-i18n="feat_title">Three Tightly-Coupled Building Blocks</h2>
-      <p data-i18n="feat_sub">Use only the lightweight CLI/MCP binary, embed the FPS probe in self-drawn GPU apps, or run the full 6-platform dashboard.</p>
+      <p data-i18n="feat_sub">Use only the lightweight CLI/MCP binary, embed the FPS &amp; device-log probe in self-drawn GPU apps, or run the full 6-platform dashboard.</p>
+    </div>
+    <div class="demo-frame" style="margin-bottom:28px">
+      <img src="assets/architecture.svg" alt="Playdesk architecture diagram showing AI Agent, SSH/ADB/Probe, 6 platforms, and real-device log feedback loop">
     </div>
     <div class="cards-3">
       <div class="card">

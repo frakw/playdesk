@@ -304,10 +304,12 @@
       <button class="tab active" id="tab-artifacts" onclick="switchTab('artifacts')">Artifacts</button>
       <button class="tab" id="tab-screenshots" onclick="switchTab('screenshots')">Screenshots</button>
       <button class="tab" id="tab-compare" onclick="switchTab('compare')">Side-by-Side Comparison</button>
+      <button class="tab" id="tab-devlogs" onclick="switchTab('devlogs')">Device Logs</button>
     </div>
     <div id="panel-artifacts"></div>
     <div id="panel-screenshots" style="display:none"></div>
     <div id="panel-compare" style="display:none"></div>
+    <div id="panel-devlogs" style="display:none"></div>
   </div>
 </div>
 
@@ -586,6 +588,25 @@ function renderAll() {
         `;
       }).join('') + `</div>`;
 
+  const dlogs = STATE.client_logs || [];
+  document.getElementById('panel-devlogs').innerHTML = dlogs.length === 0
+    ? '<div style="color:var(--muted);font-size:12px">No real-device logs received yet. Enable <code>probe.enable_hub_sink(...)</code> in dev builds to stream runtime logs &amp; panics here for AI debugging (queryable via <code>GET /api/client/logs?format=text</code>).</div>'
+    : `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">` +
+      `<span class="mono" style="color:var(--muted)">Latest ${dlogs.length} device entries · AI query endpoint: <code>/api/client/logs?format=text</code></span>` +
+      `<a class="btn" href="/api/client/logs?format=text" target="_blank">Open Plain Text</a></div>` +
+      `<table><thead><tr><th>Time</th><th>Level</th><th>Device</th><th>Platform</th><th>Tag</th><th>Message</th></tr></thead><tbody>` +
+      dlogs.map(l => {
+        const cls = (l.level === 'ERROR' || l.level === 'PANIC') ? 'failed' : (l.level === 'WARN' ? 'running' : '');
+        return `<tr>
+          <td class="mono" style="color:var(--muted);white-space:nowrap">${fmtTime(l.ts)}</td>
+          <td><span class="badge ${cls}">${esc(l.level)}</span></td>
+          <td class="mono">${esc(l.device_id)}</td>
+          <td class="mono" style="color:var(--muted)">${esc(l.platform)} ${esc(l.build_commit)}</td>
+          <td class="mono">${esc(l.tag)}</td>
+          <td class="mono" style="word-break:break-word">${esc(l.msg)}</td>
+        </tr>`;
+      }).join('') + `</tbody></table>`;
+
   const urls = STATE.setup.all_urls || [];
   if (!SELECTED_HUB_URL || (urls.length > 0 && !urls.includes(SELECTED_HUB_URL))) {
     SELECTED_HUB_URL = STATE.setup.preferred_url;
@@ -658,9 +679,11 @@ function switchTab(t) {
   document.getElementById('tab-artifacts').classList.toggle('active', t === 'artifacts');
   document.getElementById('tab-screenshots').classList.toggle('active', t === 'screenshots');
   document.getElementById('tab-compare').classList.toggle('active', t === 'compare');
+  document.getElementById('tab-devlogs').classList.toggle('active', t === 'devlogs');
   document.getElementById('panel-artifacts').style.display = t === 'artifacts' ? 'block' : 'none';
   document.getElementById('panel-screenshots').style.display = t === 'screenshots' ? 'block' : 'none';
   document.getElementById('panel-compare').style.display = t === 'compare' ? 'block' : 'none';
+  document.getElementById('panel-devlogs').style.display = t === 'devlogs' ? 'block' : 'none';
 }
 
 function openWorkerModal() { document.getElementById('worker-modal').classList.add('open'); }

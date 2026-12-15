@@ -8,6 +8,13 @@
 [![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
+![Linux](https://img.shields.io/badge/Linux-18181b?style=flat-square&logo=linux&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-18181b?style=flat-square&logo=windows&logoColor=38bdf8)
+![macOS](https://img.shields.io/badge/macOS-18181b?style=flat-square&logo=apple&logoColor=white)
+![Android](https://img.shields.io/badge/Android-18181b?style=flat-square&logo=android&logoColor=3ddc84)
+![iOS](https://img.shields.io/badge/iOS-18181b?style=flat-square&logo=ios&logoColor=white)
+![WebAssembly](https://img.shields.io/badge/Web_(WASM)-18181b?style=flat-square&logo=webassembly&logoColor=a78bfa)
+
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Playdesk 驅動 Windows、Android 與即時 FPS 探針示範" width="900">
 </p>
@@ -46,7 +53,11 @@ Retina PNG Screenshot      █████████████████�
 
 ---
 
-## 核心模組
+## 整體架構與核心模組
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="Playdesk 跨平台系統架構圖：AI 代理、SSH/ADB/Probe、6 大目標系統與實機日誌回傳閉環" width="960">
+</p>
 
 1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`3.7 MB`），整合 Windows UIA、Linux AT-SPI + X11、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
 2. **`crates/playdesk-probe`**：專為 GPUI / egui / Skia 等自繪 GPU 框架打造的內嵌效能與語意探針，即時輸出 `FPS`、`p50/p95/p99`、輸入延遲、自訂語意樹與具名動作。
@@ -62,6 +73,7 @@ Retina PNG Screenshot      █████████████████�
 - **反向連線遠端建置機**：macOS 與 Windows 節點主動對外連線，採用 Bearer Token 與嚴格任務白名單，筆電免開任何防火牆埠。
 - **一鍵全平台建置矩陣**：同步排程 Linux、Windows、macOS（`.dmg`）、Android（`.apk`）、iOS Simulator／`.ipa` 與 Web（WASM），即時 SSE 串流日誌並提供 SHA-256 產物下載。
 - **並排視覺與效能對比**：在同一頁面並排檢視各平台最新截圖、`playdesk-probe` FPS／p95 幀耗時、記憶體佔用與無障礙樹快照。
+- **實機開發版日誌與當機即時回傳（Device Logs）**：針對「模擬器沒事、裝到真機就出錯」的痛點，開發版可透過 `probe.enable_hub_sink(...)` 與 `install_panic_hook()` 在背景非阻塞把實機 log 與 panic 經區網／VPN 送回 `POST /api/client/logs`，AI 代理直接讀 `GET /api/client/logs?format=text` 或在控制台 **Device Logs** 分頁即時除錯。
 
 <p align="center">
   <img src="docs/assets/hub-dashboard.png" alt="playdesk-hub 網頁控制台截圖：多節點狀態、6 平台建置矩陣、即時日誌與並排效能數據" width="900">

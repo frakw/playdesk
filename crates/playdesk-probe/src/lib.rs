@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FRAME_SAMPLES: usize = 600;
 const MAX_INPUT_SAMPLES: usize = 120;
@@ -59,6 +61,25 @@ pub struct MetricsSnapshot {
     pub input_p95_ms: Option<f64>,
 }
 
+/// Metadata identifying the physical device and dev build shipping logs to `playdesk-hub`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceMeta {
+    pub device_id: String,
+    pub app: String,
+    pub platform: String,
+    pub os_version: String,
+    pub build_commit: String,
+}
+
+/// One structured runtime log or panic entry shipped to `playdesk-hub`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub ts_ms: u64,
+    pub level: String,
+    pub tag: String,
+    pub msg: String,
+}
+
 type ActionFn = Arc<dyn Fn(Value) -> Result<Value> + Send + Sync>;
 
 struct Inner {
@@ -68,6 +89,7 @@ struct Inner {
     nodes: Vec<ProbeNode>,
     state: HashMap<String, Value>,
     actions: HashMap<String, ActionFn>,
+    log_tx: Option<SyncSender<LogEntry>>,
 }
 
 impl Inner {
@@ -125,6 +147,7 @@ impl Probe {
             nodes: Vec::new(),
             state: HashMap::new(),
             actions: HashMap::new(),
+            log_tx: None,
         }));
 
         #[cfg(unix)]
@@ -208,6 +231,129 @@ impl Probe {
     pub fn metrics(&self) -> MetricsSnapshot {
         self.inner.lock().unwrap().metrics()
     }
+
+    /// Enable non-blocking dev-build log & crash shipping to a `playdesk-hub` over LAN/VPN.
+    ///
+    /// Uses a bounded background ring buffer (`512` entries) so offline devices never block UI threads.
+    /// Intended for development / internal test builds only.
+    pub fn enable_hub_sink(&self, hub_url: impl Into<String>, token: impl Into<String>, meta: DeviceMeta) -> Result<()> {
+        let hub_url = hub_url.into();
+        let token = token.into();
+        let (host_port, base_path) = parse_http_url(&hub_url)?;
+        let (tx, rx) = mpsc::sync_channel::<LogEntry>(512);
+        self.inner.lock().unwrap().log_tx = Some(tx);
+
+        std::thread::Builder::new()
+            .name("playdesk-log-shipper".into())
+            .spawn(move || {
+                let mut batch: Vec<LogEntry> = Vec::with_capacity(40);
+                let mut last_flush = Instant::now();
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(entry) => {
+                            let urgent = entry.level.eq_ignore_ascii_case("error")
+                                || entry.level.eq_ignore_ascii_case("panic");
+                            batch.push(entry);
+                            if urgent || batch.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(1500) {
+                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                                batch.clear();
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !batch.is_empty() && last_flush.elapsed() >= Duration::from_millis(1500) {
+                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                                batch.clear();
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            if !batch.is_empty() {
+                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("spawn playdesk-log-shipper thread")?;
+        Ok(())
+    }
+
+    /// Emit a structured log entry (non-blocking; silently dropped if hub sink is disabled or offline).
+    pub fn log(&self, level: &str, tag: &str, msg: impl Into<String>) {
+        if let Some(tx) = self.inner.lock().unwrap().log_tx.as_ref() {
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = tx.try_send(LogEntry {
+                ts_ms,
+                level: level.to_ascii_uppercase(),
+                tag: tag.to_string(),
+                msg: msg.into(),
+            });
+        }
+    }
+
+    /// Wrap the process panic hook so uncaught panics on real devices ship immediately to `playdesk-hub`.
+    pub fn install_panic_hook(&self) {
+        let probe = self.clone();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("panic");
+            probe.log("PANIC", "panic", format!("{payload} at {loc}"));
+            std::thread::sleep(Duration::from_millis(150));
+            prev(info);
+        }));
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(String, String)> {
+    let stripped = url
+        .strip_prefix("http://")
+        .with_context(|| format!("hub sink currently expects plain LAN/VPN http:// URL, got `{url}`"))?;
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, ""),
+    };
+    let host_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    Ok((host_port, path.trim_end_matches('/').to_string()))
+}
+
+fn post_client_logs(host_port: &str, base_path: &str, token: &str, meta: &DeviceMeta, entries: &[LogEntry]) -> Result<()> {
+    let body = serde_json::to_vec(&json!({
+        "device_id": meta.device_id,
+        "app": meta.app,
+        "platform": meta.platform,
+        "os_version": meta.os_version,
+        "build_commit": meta.build_commit,
+        "entries": entries,
+    }))?;
+    let mut stream = TcpStream::connect(host_port)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "POST {base_path}/api/client/logs HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
 }
 
 /// Client for querying a running `playdesk-probe` instance by app name.
@@ -370,5 +516,40 @@ mod tests {
 
         let res = query_probe(&app, "action", json!({ "name": "ping", "args": 42 })).expect("invoke action");
         assert_eq!(res["pong"], 42);
+    }
+
+    #[test]
+    fn hub_sink_ships_logs_to_local_http_listener() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().unwrap();
+        let recv_handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let _ = sock.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let app = format!("test-sink-{}", std::process::id());
+        let probe = Probe::start(&app).expect("start probe");
+        probe
+            .enable_hub_sink(
+                format!("http://{addr}"),
+                "tok-123",
+                DeviceMeta {
+                    device_id: "pixel-9".into(),
+                    app: "demo".into(),
+                    platform: "android".into(),
+                    os_version: "Android 15".into(),
+                    build_commit: "abc1234".into(),
+                },
+            )
+            .expect("enable hub sink");
+        probe.log("error", "renderer", "vkQueuePresent failed");
+
+        let raw = recv_handle.join().expect("join listener");
+        assert!(raw.starts_with("POST /api/client/logs HTTP/1.1"));
+        assert!(raw.contains("Authorization: Bearer tok-123"));
+        assert!(raw.contains("vkQueuePresent failed"));
     }
 }

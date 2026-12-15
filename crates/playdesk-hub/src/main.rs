@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
@@ -284,6 +284,19 @@ struct LocalTelemetry {
     web_preview_ready: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClientLogEntry {
+    ts: DateTime<Utc>,
+    device_id: String,
+    app: String,
+    platform: String,
+    os_version: String,
+    build_commit: String,
+    level: String,
+    tag: String,
+    msg: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SseEvent {
@@ -291,6 +304,7 @@ enum SseEvent {
     JobLog { job_id: String, lines: Vec<String> },
     JobChanged { job_id: String, status: JobStatus },
     WorkerChanged { worker_id: String, online: bool },
+    ClientLog { device_id: String, count: usize },
 }
 
 struct HubState {
@@ -303,6 +317,7 @@ struct HubState {
     port: u16,
     jobs: Mutex<Vec<Job>>,
     workers: Mutex<HashMap<String, WorkerRecord>>,
+    client_logs: Mutex<VecDeque<ClientLogEntry>>,
     local: Mutex<LocalTelemetry>,
     cancelled: Mutex<HashMap<String, bool>>,
     tx: broadcast::Sender<SseEvent>,
@@ -592,6 +607,16 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
         .cloned()
         .unwrap_or_else(|| "127.0.0.1".into());
 
+    let recent_client_logs: Vec<ClientLogEntry> = state
+        .client_logs
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .take(120)
+        .cloned()
+        .collect();
+
     Json(serde_json::json!({
         "project_name": state.project_name,
         "local": local,
@@ -602,6 +627,7 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
         "artifacts": all_artifacts,
         "screenshots": all_screenshots,
         "comparison": comparison,
+        "client_logs": recent_client_logs,
         "setup": {
             "port": state.port,
             "preferred_url": format!("http://{preferred_ip}:{}", state.port),
@@ -1007,6 +1033,145 @@ async fn api_matrix_run(State(state): State<Arc<HubState>>) -> Response {
     (StatusCode::CREATED, Json(serde_json::json!({ "ok": true, "queued": queued_ids }))).into_response()
 }
 
+#[derive(Deserialize)]
+struct IncomingLogEntry {
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default = "default_info_level")]
+    level: String,
+    #[serde(default)]
+    tag: String,
+    msg: String,
+}
+
+fn default_info_level() -> String {
+    "INFO".into()
+}
+
+#[derive(Deserialize)]
+struct ClientLogsReq {
+    device_id: String,
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    os_version: String,
+    #[serde(default)]
+    build_commit: String,
+    entries: Vec<IncomingLogEntry>,
+}
+
+async fn api_client_logs_ingest(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<ClientLogsReq>,
+) -> Response {
+    if !check_token(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+    }
+    let count = req.entries.len();
+    if count == 0 {
+        return Json(serde_json::json!({ "ok": true, "accepted": 0 })).into_response();
+    }
+    let safe_dev = sanitize_filename(&req.device_id);
+    let log_path = state.data_dir.join("client-logs").join(format!("{safe_dev}.jsonl"));
+    let mut jsonl_buf = String::new();
+    let mut prepared = Vec::with_capacity(count);
+    for e in req.entries {
+        let ts = if e.ts_ms > 0 {
+            DateTime::<Utc>::from_timestamp_millis(e.ts_ms as i64).unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        };
+        let rec = ClientLogEntry {
+            ts,
+            device_id: req.device_id.clone(),
+            app: req.app.clone(),
+            platform: req.platform.clone(),
+            os_version: req.os_version.clone(),
+            build_commit: req.build_commit.clone(),
+            level: e.level.to_ascii_uppercase(),
+            tag: e.tag,
+            msg: e.msg,
+        };
+        if let Ok(line) = serde_json::to_string(&rec) {
+            jsonl_buf.push_str(&line);
+            jsonl_buf.push('\n');
+        }
+        prepared.push(rec);
+    }
+
+    if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open(&log_path).await {
+        use tokio::io::AsyncWriteExt;
+        let _ = f.write_all(jsonl_buf.as_bytes()).await;
+    }
+
+    {
+        let mut ring = state.client_logs.lock().await;
+        for rec in prepared {
+            if ring.len() >= 2000 {
+                ring.pop_front();
+            }
+            ring.push_back(rec);
+        }
+    }
+    state.emit(SseEvent::ClientLog { device_id: req.device_id, count });
+    state.emit(SseEvent::StateUpdated);
+    Json(serde_json::json!({ "ok": true, "accepted": count })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ClientLogsQuery {
+    device: Option<String>,
+    level: Option<String>,
+    limit: Option<usize>,
+    format: Option<String>,
+}
+
+async fn api_client_logs_query(
+    State(state): State<Arc<HubState>>,
+    Query(q): Query<ClientLogsQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(200).min(1000);
+    let want_dev = q.device.as_deref().map(str::to_lowercase);
+    let want_lvl = q.level.as_deref().map(str::to_ascii_uppercase);
+    let entries: Vec<ClientLogEntry> = {
+        let ring = state.client_logs.lock().await;
+        ring.iter()
+            .rev()
+            .filter(|e| {
+                want_dev.as_ref().is_none_or(|d| e.device_id.to_lowercase().contains(d))
+                    && match want_lvl.as_deref() {
+                        Some("ERROR") | Some("PANIC") => matches!(e.level.as_str(), "ERROR" | "PANIC"),
+                        Some("WARN") => matches!(e.level.as_str(), "WARN" | "ERROR" | "PANIC"),
+                        Some(other) if !other.is_empty() && other != "ALL" => e.level == other,
+                        _ => true,
+                    }
+            })
+            .take(limit)
+            .cloned()
+            .collect()
+    };
+    if q.format.as_deref() == Some("text") {
+        let mut out = String::new();
+        for e in entries.iter().rev() {
+            out.push_str(&format!(
+                "{} [{}] [{} {} @{}] {}: {}\n",
+                e.ts.format("%H:%M:%S%.3f"),
+                e.level,
+                e.device_id,
+                e.platform,
+                e.build_commit,
+                e.tag,
+                e.msg
+            ));
+        }
+        return ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], out).into_response();
+    }
+    Json(serde_json::json!({ "entries": entries })).into_response()
+}
+
 async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
     if !check_token(&headers, &state.token) {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
@@ -1254,7 +1419,7 @@ async fn main() {
         .unwrap_or_else(|| PathBuf::from("./scripts"));
     let targets = if cfg.targets.is_empty() { default_targets() } else { cfg.targets };
 
-    for d in ["logs", "artifacts", "screenshots", "web-preview"] {
+    for d in ["logs", "artifacts", "screenshots", "web-preview", "client-logs"] {
         let _ = std::fs::create_dir_all(data_dir.join(d));
     }
     let _ = std::fs::create_dir_all(&scripts_dir);
@@ -1274,6 +1439,7 @@ async fn main() {
         port,
         jobs: Mutex::new(jobs),
         workers: Mutex::new(HashMap::new()),
+        client_logs: Mutex::new(VecDeque::with_capacity(2000)),
         local: Mutex::new(initial_local),
         cancelled: Mutex::new(HashMap::new()),
         tx,
@@ -1333,6 +1499,7 @@ async fn main() {
         .route("/api/worker/jobs/{id}/complete", post(api_worker_complete))
         .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
         .route("/api/worker/jobs/{id}/metrics", post(api_worker_metrics))
+        .route("/api/client/logs", post(api_client_logs_ingest).get(api_client_logs_query))
         .route("/api/source/repo.tar.gz", get(api_source_tarball))
         .route("/setup/mac-worker.py", get(setup_mac_worker_py))
         .route("/setup/install-mac.sh", get(setup_install_mac_sh))

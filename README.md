@@ -8,6 +8,13 @@
 [![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
+![Linux](https://img.shields.io/badge/Linux-18181b?style=flat-square&logo=linux&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-18181b?style=flat-square&logo=windows&logoColor=38bdf8)
+![macOS](https://img.shields.io/badge/macOS-18181b?style=flat-square&logo=apple&logoColor=white)
+![Android](https://img.shields.io/badge/Android-18181b?style=flat-square&logo=android&logoColor=3ddc84)
+![iOS](https://img.shields.io/badge/iOS-18181b?style=flat-square&logo=ios&logoColor=white)
+![WebAssembly](https://img.shields.io/badge/Web_(WASM)-18181b?style=flat-square&logo=webassembly&logoColor=a78bfa)
+
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Playdesk driving Windows, Android, and live FPS telemetry from CLI and MCP" width="900">
 </p>
@@ -50,6 +57,10 @@ Retina PNG Screenshot      █████████████████�
 
 ## Architecture
 
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="Playdesk cross-platform architecture diagram: AI Agent, SSH/ADB/Probe transport, 6 target OSes, and playdesk-hub build & real-device log feedback loop" width="960">
+</p>
+
 ```text
   AI Agent / CLI ──▶ playdesk (CLI / MCP stdio server)
                        ├─ --ssh <host>  ──▶ playdesk bridge ──local pipe──▶ playdesk host
@@ -81,6 +92,7 @@ Retina PNG Screenshot      █████████████████�
 - **Reverse-connecting workers**: macOS and Windows nodes connect outward with a per-instance Bearer token and strict target allowlist — zero inbound ports needed on your laptops.
 - **One-click Matrix Run**: build Linux, Windows, macOS (`.dmg`), Android (`.apk`), iOS Simulator / `.ipa`, and Web (WASM) concurrently with live SSE log streaming and SHA-256 artifact registry.
 - **Side-by-Side Comparison**: compare platform screenshots, `playdesk-probe` FPS/p95 metrics, memory usage, and accessibility tree snapshots for each commit.
+- **Real-Device Log & Crash Inbox**: installed dev builds on physical phones or laptops can stream runtime logs and uncaught panics back to `POST /api/client/logs` over LAN/VPN (`probe.enable_hub_sink(...)`), so AI agents can immediately debug real-device issues via `GET /api/client/logs?format=text` or the Hub's **Device Logs** tab.
 
 <p align="center">
   <img src="docs/assets/hub-dashboard.png" alt="playdesk-hub monochrome web dashboard showing Linux, macOS, Windows nodes, 6-platform build matrix, live logs, and side-by-side telemetry" width="900">
