@@ -129,6 +129,78 @@ impl Inner {
     }
 }
 
+/// Standalone, sandbox-safe real-device log & crash shipper for `playdesk-hub`.
+///
+/// Unlike [`Probe`], this does not open any local Unix socket or named pipe, making it safe
+/// for strictly sandboxed mobile dev builds (Android & iOS) as well as desktop apps.
+#[derive(Clone)]
+pub struct HubLogSink {
+    tx: SyncSender<LogEntry>,
+}
+
+impl HubLogSink {
+    /// Start a background non-blocking log shipper to `hub_url` (`http://<lan-or-vpn-ip>:8080`).
+    pub fn start(hub_url: impl Into<String>, token: impl Into<String>, meta: DeviceMeta) -> Result<Self> {
+        let tx = spawn_hub_shipper(hub_url.into(), token.into(), meta)?;
+        Ok(Self { tx })
+    }
+
+    /// Emit a structured log line (non-blocking; silently dropped if offline or buffer is full).
+    pub fn log(&self, level: &str, tag: &str, msg: impl Into<String>) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self.tx.try_send(LogEntry {
+            ts_ms,
+            level: level.to_ascii_uppercase(),
+            tag: tag.to_string(),
+            msg: msg.into(),
+        });
+    }
+}
+
+fn spawn_hub_shipper(hub_url: String, token: String, meta: DeviceMeta) -> Result<SyncSender<LogEntry>> {
+    let (host_port, base_path) = parse_http_url(&hub_url)?;
+    let (tx, rx) = mpsc::sync_channel::<LogEntry>(512);
+
+    std::thread::Builder::new()
+        .name("playdesk-log-shipper".into())
+        .spawn(move || {
+            let mut batch: Vec<LogEntry> = Vec::with_capacity(40);
+            let mut last_flush = Instant::now();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(entry) => {
+                        let urgent = entry.level.eq_ignore_ascii_case("error")
+                            || entry.level.eq_ignore_ascii_case("panic");
+                        batch.push(entry);
+                        if urgent || batch.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(1500) {
+                            let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                            batch.clear();
+                            last_flush = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !batch.is_empty() && last_flush.elapsed() >= Duration::from_millis(1500) {
+                            let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                            batch.clear();
+                            last_flush = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if !batch.is_empty() {
+                            let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .context("spawn playdesk-log-shipper thread")?;
+    Ok(tx)
+}
+
 /// Handle to a running in-app probe server.
 #[derive(Clone)]
 pub struct Probe {
@@ -237,46 +309,8 @@ impl Probe {
     /// Uses a bounded background ring buffer (`512` entries) so offline devices never block UI threads.
     /// Intended for development / internal test builds only.
     pub fn enable_hub_sink(&self, hub_url: impl Into<String>, token: impl Into<String>, meta: DeviceMeta) -> Result<()> {
-        let hub_url = hub_url.into();
-        let token = token.into();
-        let (host_port, base_path) = parse_http_url(&hub_url)?;
-        let (tx, rx) = mpsc::sync_channel::<LogEntry>(512);
+        let tx = spawn_hub_shipper(hub_url.into(), token.into(), meta)?;
         self.inner.lock().unwrap().log_tx = Some(tx);
-
-        std::thread::Builder::new()
-            .name("playdesk-log-shipper".into())
-            .spawn(move || {
-                let mut batch: Vec<LogEntry> = Vec::with_capacity(40);
-                let mut last_flush = Instant::now();
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(500)) {
-                        Ok(entry) => {
-                            let urgent = entry.level.eq_ignore_ascii_case("error")
-                                || entry.level.eq_ignore_ascii_case("panic");
-                            batch.push(entry);
-                            if urgent || batch.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(1500) {
-                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
-                                batch.clear();
-                                last_flush = Instant::now();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !batch.is_empty() && last_flush.elapsed() >= Duration::from_millis(1500) {
-                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
-                                batch.clear();
-                                last_flush = Instant::now();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            if !batch.is_empty() {
-                                let _ = post_client_logs(&host_port, &base_path, &token, &meta, &batch);
-                            }
-                            break;
-                        }
-                    }
-                }
-            })
-            .context("spawn playdesk-log-shipper thread")?;
         Ok(())
     }
 
