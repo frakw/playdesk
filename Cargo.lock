@@ -1377,6 +1377,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sshdesk-probe",
  "uiautomation",
  "windows",
  "zbus",
@@ -1397,6 +1398,16 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tower-http",
+]
+
+[[package]]
+name = "sshdesk-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "interprocess",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
