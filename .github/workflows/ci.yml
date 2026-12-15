@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & test workspace
+        run: cargo test --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Python scripts syntax
+        run: |
+          python3 -m py_compile crates/sshdesk-hub/assets/mac-worker.py
+          python3 -m py_compile lab/android/ui.py
+      - name: Check shell scripts syntax
+        run: |
+          bash -n crates/sshdesk-hub/assets/install-mac.sh
+          sh -n lab/linux/run.sh
+          sh -n lab/android/setup.sh
+          sh -n lab/android/emu.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check sshdesk (Windows UI Automation host)
+        run: cargo check -p sshdesk --all-targets

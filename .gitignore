@@ -1,1 +1,9 @@
-target/
+/target
+**/target
+/data
+**/data
+*.log
+.DS_Store
+sshdesk-hub.toml
+__pycache__/
+*.pyc
