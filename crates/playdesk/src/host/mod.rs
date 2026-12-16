@@ -214,30 +214,37 @@ fn send_cmd(tx: &mpsc::Sender<HostMsg>, conn_id: u64, method: String, params: Va
     reply_rx.recv().map_err(|_| anyhow::anyhow!("host worker dropped reply"))?
 }
 
-/// Non-blocking `wait`: polls `tree` in short steps and sleeps on the connection thread between
-/// polls so other connected clients are never blocked on the platform thread.
+/// Non-blocking `wait`: polls `tree` with `no_cache: true` while sleeping on the connection thread
+/// so other clients' caches are never disturbed during waiting. Once a match appears, captures one
+/// fresh cached `tree` snapshot so the returned element `id` and `tree_gen` are immediately actionable.
 fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value) -> Result<Value> {
     let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
     let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
-    let mut tree_params = params.clone();
-    if let Some(obj) = tree_params.as_object_mut() {
+    let mut poll_params = params.clone();
+    if let Some(obj) = poll_params.as_object_mut() {
         obj.entry("all".to_string()).or_insert(json!(true));
-        // Read-only poll: never clobber other clients' cached element IDs or advance tree_gen.
         obj.insert("no_cache".into(), json!(true));
     }
+    let mut commit_params = params.clone();
+    if let Some(obj) = commit_params.as_object_mut() {
+        obj.entry("all".to_string()).or_insert(json!(true));
+        obj.remove("no_cache");
+    }
+    let matches_text = |n: &Value| {
+        n.get("name").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
+            || n.get("value").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
+    };
     let start = Instant::now();
     loop {
-        if let Ok(v) = send_cmd(tx, conn_id, "tree".into(), tree_params.clone())
-            && let Some(nodes) = v.get("nodes").and_then(Value::as_array)
-            && let Some(found) = nodes.iter().find(|n| {
-                n.get("name").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
-                    || n.get("value").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
-            })
+        if let Ok(v) = send_cmd(tx, conn_id, "tree".into(), poll_params.clone())
+            && v.get("nodes").and_then(Value::as_array).is_some_and(|nodes| nodes.iter().any(matches_text))
+            && let Ok(fresh) = send_cmd(tx, conn_id, "tree".into(), commit_params.clone())
+            && let Some(found) = fresh.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
         {
             return Ok(json!({
                 "node": found,
                 "elapsed_ms": start.elapsed().as_millis() as u64,
-                "tree_gen": v.get("tree_gen").cloned().unwrap_or(Value::Null),
+                "tree_gen": fresh.get("tree_gen").cloned().unwrap_or(Value::Null),
             }));
         }
         if start.elapsed() >= timeout {
@@ -389,6 +396,15 @@ mod tests {
         assert_eq!(inv["method"], "invoke");
 
         wait_handle.join().unwrap();
+
+        // When wait DOES find a node, it commits a fresh snapshot with a valid tree_gen so
+        // immediately invoking the returned node id succeeds!
+        let found = run_wait_nonblocking(&tx, 3, &json!({ "text": "Demo Button", "timeout_ms": 500 })).unwrap();
+        let found_gen = found["tree_gen"].as_u64().expect("wait must return committed tree_gen");
+        let found_id = found["node"]["id"].as_u64().unwrap();
+        let inv2 = send_cmd(&tx, 3, "invoke".into(), json!({ "id": found_id, "tree_gen": found_gen })).unwrap();
+        assert_eq!(inv2["method"], "invoke");
+
         drop(tx);
         worker.join().unwrap();
     }

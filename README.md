@@ -32,7 +32,7 @@ Playdesk separates **native OS UI automation** (`playdesk`), **in-app instrument
 | **macOS** | Yes (Accessibility JXA: `AXPress`, `AXValue` `set_value`) | Yes (CGEvent / System Events) | Yes (`screencapture -l <CGWindowID>` / `-R`) | Yes (`ps` + local Probe IPC & HubLogSink) | Yes (remote macOS worker `.app`/`.dmg`) |
 | **Android** | Yes (`uiautomator` XML + persisted CLI node cache) | Yes (`adb input tap` / shell-quoted `text` / `keyevent`) | Yes (`adb exec-out screencap -p`) | `dumpsys meminfo` + `HubLogSink` device log shipping | Yes (local APK + KVM emulator) |
 | **iOS** | Not via OS driver (use Simulator / Hub) | Not via OS driver | Simulator screenshot via macOS Hub worker | `HubLogSink` real-device log & panic shipping | Yes (macOS worker: Simulator + `.ipa`) |
-| **Web (WASM)** | Use Playwright for DOM | Use Playwright | Sandboxed preview hosted by Hub | Console / Hub build telemetry | Yes (WASM bundle + sandboxed `/web-preview/`) |
+| **Web (WASM)** | Use Playwright for DOM | Use Playwright | Isolated preview server (`:8081`) | Console / Hub build telemetry | Yes (WASM bundle + isolated preview port) |
 
 ---
 

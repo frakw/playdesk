@@ -32,7 +32,7 @@ Playdesk 將 **原生系統無障礙驅動**（`playdesk`）、**App 內嵌探�
 | **macOS** | 支援（Accessibility JXA：`AXPress`、`AXValue` `set_value`） | 支援（CGEvent / System Events） | 支援（`screencapture -l <CGWindowID>`） | 支援（`ps` + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
 | **Android** | 支援（`uiautomator` XML＋CLI 節點快取持久化） | 支援（`adb input`，完整 shell 引號跳脫） | 支援（`adb exec-out screencap -p`） | `dumpsys meminfo` + `HubLogSink` 實機日誌回傳 | 支援（本機 APK + KVM 模擬器） |
 | **iOS** | 無系統自動化驅動（改走模擬器與 Hub） | 無系統自動化驅動 | 由 macOS Worker 擷取模擬器截圖 | `HubLogSink` 實機日誌與當機回傳 | 支援（macOS Worker：模擬器 + `.ipa`） |
-| **Web (WASM)** | DOM 請用 Playwright | 請用 Playwright | 由 Hub 沙盒託管 `/web-preview/` | 瀏覽器 Console / Hub 建置紀錄 | 支援（WASM 打包 + 沙盒預覽託管） |
+| **Web (WASM)** | DOM 請用 Playwright | 請用 Playwright | 由 Hub 獨立預覽埠（`:8081`）託管 | 瀏覽器 Console / Hub 建置紀錄 | 支援（WASM 打包 + 獨立預覽埠） |
 
 ---
 

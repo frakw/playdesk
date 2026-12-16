@@ -29,6 +29,9 @@ struct Cli {
     /// Specific Android `adb -s <SERIAL>` device serial (implies `--adb`)
     #[arg(long, global = true)]
     adb_serial: Option<String>,
+    /// Explicit UI tree generation from a previous `tree`/`wait` call to guard against stale IDs
+    #[arg(long, global = true)]
+    tree_gen: Option<u64>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -214,7 +217,7 @@ fn main() -> Result<()> {
     let mut params = strip_nulls(params);
     let target_key = cli_target_key(cli.ssh.as_deref(), adb_opt.as_ref());
     if method_uses_element_id(method, &params)
-        && let Some(tgen) = load_cli_tree_gen(&target_key)
+        && let Some(tgen) = cli.tree_gen.or_else(|| load_cli_tree_gen(&target_key))
         && let Some(obj) = params.as_object_mut()
     {
         obj.entry("tree_gen".to_string()).or_insert(json!(tgen));
@@ -233,7 +236,7 @@ fn main() -> Result<()> {
         c.call(method, params)?
     };
 
-    if matches!(method, "tree" | "windows")
+    if matches!(method, "tree" | "windows" | "wait")
         && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
     {
         save_cli_tree_gen(&target_key, tgen);
@@ -325,6 +328,9 @@ fn render(method: &str, v: &Value) -> String {
             let mut s = proto::format_tree(&nodes);
             if v["truncated"].as_bool() == Some(true) {
                 s.push_str("… (truncated; use --max or --depth)\n");
+            }
+            if let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64) {
+                s.push_str(&format!("# tree_gen={tgen}\n"));
             }
             s
         }

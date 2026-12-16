@@ -327,8 +327,10 @@ struct HubState {
     scripts_dir: PathBuf,
     token: String,
     sessions: Mutex<HashSet<String>>,
-    preview_tickets: Mutex<HashMap<String, Instant>>,
-    preview_sessions: Mutex<HashSet<String>>,
+    /// Single-use preview ticket -> (created_at, parent hub session_id if minted from cookie)
+    preview_tickets: Mutex<HashMap<String, (Instant, Option<String>)>>,
+    /// Active preview session -> parent hub session_id (revoked together on hub logout)
+    preview_sessions: Mutex<HashMap<String, Option<String>>>,
     port: u16,
     preview_port: u16,
     jobs: Mutex<Vec<Job>>,
@@ -725,7 +727,10 @@ async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     {
         let mut sessions = state.sessions.lock().await;
         if sessions.len() >= MAX_ACTIVE_SESSIONS {
-            sessions.clear();
+            let evicted: Vec<String> = sessions.drain().collect();
+            for old in evicted {
+                let _ = state.session_revoked_tx.send(old);
+            }
         }
         sessions.insert(sid.clone());
     }
@@ -743,6 +748,8 @@ async fn api_auth_logout(State(state): State<Arc<HubState>>, headers: HeaderMap)
     }
     if let Some(sid) = extract_session_cookie(&headers) {
         state.sessions.lock().await.remove(&sid);
+        state.preview_tickets.lock().await.retain(|_, (_, owner)| owner.as_deref() != Some(sid.as_str()));
+        state.preview_sessions.lock().await.retain(|_, owner| owner.as_deref() != Some(sid.as_str()));
         let _ = state.session_revoked_tx.send(sid);
     }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
@@ -760,15 +767,20 @@ async fn api_create_preview_session(State(state): State<Arc<HubState>>, headers:
     if !check_auth(&headers, &state).await {
         return unauthorized();
     }
+    let parent_sid = if check_token(&headers, &state.token) {
+        None
+    } else {
+        extract_session_cookie(&headers)
+    };
     let ticket = new_session_id();
     let now = Instant::now();
     {
         let mut tickets = state.preview_tickets.lock().await;
-        tickets.retain(|_, created| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
+        tickets.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
         if tickets.len() >= MAX_ACTIVE_SESSIONS {
             tickets.clear();
         }
-        tickets.insert(ticket.clone(), now);
+        tickets.insert(ticket.clone(), (now, parent_sid));
     }
     Json(serde_json::json!({
         "ticket": ticket,
@@ -880,6 +892,8 @@ async fn api_events(State(state): State<Arc<HubState>>, headers: HeaderMap) -> R
     if !check_origin(&headers) {
         return forbidden_origin();
     }
+    // Subscribe BEFORE validating session so a concurrent logout cannot race past us.
+    let mut rev_rx = state.session_revoked_tx.subscribe();
     if !check_auth(&headers, &state).await {
         return unauthorized();
     }
@@ -889,7 +903,6 @@ async fn api_events(State(state): State<Arc<HubState>>, headers: HeaderMap) -> R
         extract_session_cookie(&headers)
     };
     let mut ev_rx = state.tx.subscribe();
-    let mut rev_rx = state.session_revoked_tx.subscribe();
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
         loop {
@@ -1641,27 +1654,22 @@ struct PreviewAuthQuery {
 }
 
 async fn preview_redeem_ticket(State(state): State<Arc<HubState>>, Query(q): Query<PreviewAuthQuery>) -> Response {
-    let valid = {
+    let redeemed = {
         let mut tickets = state.preview_tickets.lock().await;
-        tickets.retain(|_, created| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
+        tickets.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
         let matched_key = tickets.keys().find(|k| ct_eq(k, q.pt.trim())).cloned();
-        if let Some(k) = matched_key {
-            tickets.remove(&k);
-            true
-        } else {
-            false
-        }
+        matched_key.and_then(|k| tickets.remove(&k)).map(|(_, owner)| owner)
     };
-    if !valid {
+    let Some(parent_sid) = redeemed else {
         return (StatusCode::UNAUTHORIZED, "invalid or expired preview ticket").into_response();
-    }
+    };
     let psid = new_session_id();
     {
         let mut ps = state.preview_sessions.lock().await;
         if ps.len() >= MAX_ACTIVE_SESSIONS {
             ps.clear();
         }
-        ps.insert(psid.clone());
+        ps.insert(psid.clone(), parent_sid);
     }
     let cookie = format!("{PREVIEW_COOKIE_NAME}={psid}; HttpOnly; SameSite=Strict; Path=/");
     let mut resp = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
@@ -1678,7 +1686,7 @@ async fn preview_auth_middleware(State(state): State<Arc<HubState>>, req: Reques
     let ok = match extract_cookie_named(req.headers(), PREVIEW_COOKIE_NAME) {
         Some(cand) => {
             let ps = state.preview_sessions.lock().await;
-            ps.iter().any(|active| ct_eq(active, &cand))
+            ps.keys().any(|active| ct_eq(active, &cand))
         }
         None => false,
     };
@@ -1981,7 +1989,7 @@ async fn main() {
         token,
         sessions: Mutex::new(HashSet::new()),
         preview_tickets: Mutex::new(HashMap::new()),
-        preview_sessions: Mutex::new(HashSet::new()),
+        preview_sessions: Mutex::new(HashMap::new()),
         port,
         preview_port,
         jobs: Mutex::new(jobs),
@@ -2116,7 +2124,7 @@ mod tests {
             token: token.into(),
             sessions: Mutex::new(HashSet::new()),
             preview_tickets: Mutex::new(HashMap::new()),
-            preview_sessions: Mutex::new(HashSet::new()),
+            preview_sessions: Mutex::new(HashMap::new()),
             port: 8080,
             preview_port: 8081,
             jobs: Mutex::new(Vec::new()),
@@ -2244,7 +2252,6 @@ mod tests {
         assert!(r_prev_on_hub.starts_with("HTTP/1.1 401"), "{r_prev_on_hub}");
         let r_prev_origin = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{prev_addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
         assert!(r_prev_origin.starts_with("HTTP/1.1 403"), "{r_prev_origin}");
-        prev_server.abort();
 
         // Active SSE stream closes immediately upon logout!
         let mut sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2269,6 +2276,11 @@ mod tests {
         .await
         .expect("SSE stream must close immediately after logout");
         assert!(sse_closed.starts_with("HTTP/1.1 200"), "{sse_closed}");
+
+        // Preview session minted by that Hub session is ALSO revoked on Hub logout!
+        let r_prev_after_logout = raw_http(prev_addr, &format!("GET /index.html HTTP/1.1\r\nHost: {prev_addr}\r\nCookie: {prev_cookie}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev_after_logout.starts_with("HTTP/1.1 401"), "{r_prev_after_logout}");
+        prev_server.abort();
 
         // Replaying the old cookie after logout returns 401
         let r_replay = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;

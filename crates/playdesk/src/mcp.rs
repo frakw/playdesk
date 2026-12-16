@@ -162,7 +162,7 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                     up.as_mut().unwrap().call(&host_method, args)
                 })();
                 if let Ok(ref v) = r
-                    && matches!(name.as_str(), "tree" | "windows")
+                    && matches!(name.as_str(), "tree" | "windows" | "wait")
                     && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
                 {
                     last_tree_gen = Some(tgen);
