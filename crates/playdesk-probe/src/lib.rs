@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -377,7 +377,11 @@ fn post_client_logs(host_port: &str, base_path: &str, token: &str, meta: &Device
         "build_commit": meta.build_commit,
         "entries": entries,
     }))?;
-    let mut stream = TcpStream::connect(host_port)?;
+    let addr = host_port
+        .to_socket_addrs()?
+        .next()
+        .with_context(|| format!("failed to resolve `{host_port}`"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let req = format!(
@@ -387,6 +391,21 @@ fn post_client_logs(host_port: &str, base_path: &str, token: &str, meta: &Device
     stream.write_all(req.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;
+    // Wait for the HTTP status line before closing the socket; otherwise async
+    // servers (hyper/axum) may observe early EOF/RST and cancel request handling.
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status)?;
+    let code = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    anyhow::ensure!(
+        (200..300).contains(&code),
+        "hub log ingest rejected: {}",
+        status.trim()
+    );
     Ok(())
 }
 
@@ -559,9 +578,29 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let recv_handle = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept");
-            let mut buf = Vec::new();
-            let _ = sock.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
+            let mut reader = BufReader::new(sock.try_clone().expect("clone sock"));
+            let mut raw = String::new();
+            let mut content_len: usize = 0;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).expect("read header");
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    raw.push_str(&line);
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                raw.push_str(&line);
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).expect("read body");
+            raw.push_str(&String::from_utf8_lossy(&body));
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = sock.flush();
+            raw
         });
 
         let app = format!("test-sink-{}", std::process::id());
