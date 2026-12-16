@@ -1562,7 +1562,7 @@ async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderM
             "--exclude=target",
             "--exclude=.git",
             "--exclude=node_modules",
-            "--exclude=data",
+            "--exclude=./data",
             "-C",
             &repo.to_string_lossy(),
             ".",
