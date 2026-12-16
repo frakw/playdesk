@@ -22,6 +22,8 @@ pub struct Lin {
     cache: HashMap<u32, ObjectRefOwned>,
     /// Bounding rects from the last `tree` / `windows` call, by id
     rects: HashMap<u32, [i32; 4]>,
+    /// Monotonic element ID counter so stale IDs from older trees are never reused
+    next_id: u32,
 }
 
 fn e(err: impl std::fmt::Display) -> anyhow::Error {
@@ -33,7 +35,13 @@ impl Lin {
         // Toolkits only publish their tree while session accessibility is on
         let _ = pollster::block_on(atspi::connection::set_session_accessibility(true));
         let conn = pollster::block_on(AccessibilityConnection::new()).map_err(|err| anyhow!("AT-SPI bus: {err} (is at-spi2-core running in this session?)"))?;
-        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new() })
+        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new(), next_id: 1 })
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        id
     }
 
     fn z(&self) -> &zbus::Connection {
@@ -176,7 +184,7 @@ impl Lin {
                 truncated = true;
                 break;
             }
-            let id = nodes.len() as u32 + 1;
+            let id = self.alloc_id();
             let Ok((node, showing)) = self.node(&r, id, depth).await else { continue };
             if !all && depth > 0 && !showing {
                 continue;
@@ -201,10 +209,9 @@ impl Lin {
     async fn windows(&mut self) -> Result<Value> {
         self.cache.clear();
         self.rects.clear();
-        self.rects.clear();
         let mut out = Vec::new();
-        for (i, w) in self.top_windows().await?.into_iter().enumerate() {
-            let id = i as u32 + 1;
+        for w in self.top_windows().await? {
+            let id = self.alloc_id();
             if let Ok((mut n, _)) = self.node(&w, id, 0).await {
                 n.actions.clear();
                 self.rects.insert(id, n.rect);

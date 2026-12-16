@@ -21,13 +21,21 @@ pub struct Win {
     walker: UITreeWalker,
     /// Elements from the last `tree` / `windows` call, by id
     cache: HashMap<u32, UIElement>,
+    /// Monotonic element ID counter so stale IDs from older trees are never reused
+    next_id: u32,
 }
 
 impl Win {
     pub fn new() -> Result<Self> {
         let uia = UIAutomation::new().map_err(|e| anyhow!("UI Automation: {e}"))?;
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
-        Ok(Win { uia, walker, cache: HashMap::new() })
+        Ok(Win { uia, walker, cache: HashMap::new(), next_id: 1 })
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        id
     }
 
     fn el(&self, params: &Value) -> Result<&UIElement> {
@@ -143,7 +151,7 @@ impl Win {
             if !all && depth > 0 && e.is_offscreen().unwrap_or(false) {
                 continue;
             }
-            let id = nodes.len() as u32 + 1;
+            let id = self.alloc_id();
             nodes.push(self.node(&e, id, depth));
             if depth < max_depth {
                 let mut kids = Vec::new();
@@ -166,8 +174,8 @@ impl Win {
     fn windows(&mut self) -> Result<Value> {
         self.cache.clear();
         let mut out = Vec::new();
-        for (i, w) in self.top_windows()?.into_iter().enumerate() {
-            let id = i as u32 + 1;
+        for w in self.top_windows()? {
+            let id = self.alloc_id();
             let mut n = self.node(&w, id, 0);
             n.actions.clear();
             out.push(n);

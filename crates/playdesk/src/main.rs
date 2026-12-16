@@ -371,10 +371,16 @@ fn render(method: &str, v: &Value) -> String {
 
 /// Pass lines between stdin/stdout and the host. Says hello with the local token itself,
 /// so the remote side never needs to know it.
+///
+/// Tracks in-flight request count so once stdin reaches EOF (e.g., single-shot `playdesk --ssh`),
+/// the bridge waits for all in-flight responses to flush to stdout and then exits cleanly without
+/// hanging waiting for the host socket to close.
 fn bridge() -> Result<()> {
     let c = pipe::Client::connect()?;
     let stream = std::sync::Arc::new(c.into_stream().into_inner());
     let recv = stream.clone();
+    let sync_state = std::sync::Arc::new((std::sync::Mutex::new((0usize, false)), std::sync::Condvar::new()));
+    let sync_r = sync_state.clone();
     let to_stdout = std::thread::spawn(move || -> Result<()> {
         let mut r = std::io::BufReader::new(&*recv);
         let mut out = std::io::stdout();
@@ -383,14 +389,48 @@ fn bridge() -> Result<()> {
             out.write_all(line.as_bytes())?;
             out.flush()?;
             line.clear();
+            let (lock, cv) = &*sync_r;
+            let mut st = lock.lock().unwrap();
+            st.0 = st.0.saturating_sub(1);
+            let done = st.1 && st.0 == 0;
+            cv.notify_all();
+            if done {
+                break;
+            }
         }
         Ok(())
     });
     for line in std::io::stdin().lock().lines() {
         let mut l = line?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        {
+            let (lock, _) = &*sync_state;
+            let mut st = lock.lock().unwrap();
+            st.0 += 1;
+        }
         l.push('\n');
         (&*stream).write_all(l.as_bytes())?;
     }
+    let (lock, cv) = &*sync_state;
+    let mut st = lock.lock().unwrap();
+    st.1 = true;
+    while st.0 > 0 {
+        let (guard, timeout) = cv.wait_timeout(st, std::time::Duration::from_secs(30)).unwrap();
+        st = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    if st.0 == 0 {
+        // All in-flight responses have been flushed to stdout; exit cleanly without blocking on
+        // the host's idle read_line() (named pipes on Windows have no half-close).
+        drop(st);
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
+    }
+    drop(st);
     let _ = to_stdout.join();
     Ok(())
 }

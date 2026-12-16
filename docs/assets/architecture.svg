@@ -83,7 +83,7 @@
 
   <rect x="840" y="138" width="232" height="58" rx="8" fill="#18181b" stroke="#27272a"/>
   <text x="854" y="160" class="t-h">Android &amp; Web (WASM)</text>
-  <text x="854" y="180" class="t-m">KVM Emulator · ADB · /web-preview/</text>
+  <text x="854" y="180" class="t-m">KVM Emulator · ADB · Preview :8081</text>
 
   <!-- In-App Probe bar -->
   <rect x="594" y="208" width="478" height="48" rx="8" fill="#191528" stroke="#4c1d95" stroke-width="1.5"/>

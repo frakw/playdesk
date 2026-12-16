@@ -19,6 +19,8 @@ pub struct Mac {
     tree_pid: Option<u32>,
     tree_window_index: Option<usize>,
     tree_window_title: Option<String>,
+    /// Monotonic element ID counter so stale IDs from older trees are never reused
+    next_id: u32,
 }
 
 impl Mac {
@@ -29,6 +31,7 @@ impl Mac {
             tree_pid: None,
             tree_window_index: None,
             tree_window_title: None,
+            next_id: 1,
         })
     }
 
@@ -74,6 +77,7 @@ JSON.stringify(out);
     fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize, no_cache: bool) -> Result<(Vec<Node>, bool)> {
         let win_filter = serde_json::to_string(&window.unwrap_or(""))?;
         let pid_filter = pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        let start_id = self.next_id;
         let script = format!(
             r#"
 const se = Application("System Events");
@@ -102,7 +106,7 @@ if (!targetWin) {{ JSON.stringify({{ nodes: [], paths: {{}}, pid: null, win_idx:
 else {{
   const out = [];
   const paths = {{}};
-  let nextId = 1;
+  let nextId = {start_id};
   let truncated = false;
   function walk(el, depth, path) {{
     if (out.length >= maxNodes) {{ truncated = true; return; }}
@@ -136,6 +140,9 @@ else {{
         let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "truncated": false }));
         let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
         let truncated = v["truncated"].as_bool().unwrap_or(false);
+        if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
+            self.next_id = max_seen.checked_add(1).unwrap_or(1);
+        }
         if !no_cache {
             self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
             self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);

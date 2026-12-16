@@ -15,15 +15,23 @@ pub struct Android {
     adb_bin: String,
     serial: Option<String>,
     nodes: HashMap<u32, Node>,
+    /// Monotonic element ID counter persisted across CLI invocations so stale IDs are never reused
+    next_id: u32,
     cache_path: PathBuf,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AndroidNodeCache {
+    next_id: u32,
+    nodes: Vec<Node>,
 }
 
 impl Android {
     pub fn new(serial: Option<String>) -> Self {
         let adb_bin = resolve_adb();
         let cache_path = node_cache_path(serial.as_deref());
-        let nodes = load_node_cache(&cache_path);
-        Self { adb_bin, serial, nodes, cache_path }
+        let (nodes, next_id) = load_node_cache(&cache_path);
+        Self { adb_bin, serial, nodes, next_id, cache_path }
     }
 
     fn adb_cmd(&self) -> Command {
@@ -77,15 +85,18 @@ impl Android {
         if xml.is_empty() {
             bail!("uiautomator dump returned empty hierarchy (is an Android device or emulator online?)");
         }
-        let all_nodes = parse_uiautomator_xml(&xml, include_all);
+        let all_nodes = parse_uiautomator_xml_from(&xml, include_all, self.next_id);
         let truncated = all_nodes.len() > max_nodes;
         let nodes: Vec<Node> = all_nodes.into_iter().take(max_nodes).collect();
+        if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
+            self.next_id = max_seen.checked_add(1).unwrap_or(1);
+        }
         if !no_cache {
             self.nodes.clear();
             for n in &nodes {
                 self.nodes.insert(n.id, n.clone());
             }
-            save_node_cache(&self.cache_path, &nodes);
+            save_node_cache(&self.cache_path, self.next_id, &nodes);
         }
         Ok((nodes, truncated))
     }
@@ -151,13 +162,16 @@ impl Platform for Android {
             "wait" => {
                 let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
                 let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
+                let matches_text = |n: &Node| {
+                    n.name.to_lowercase().contains(&text)
+                        || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
+                };
                 let start = Instant::now();
                 loop {
                     if let Ok((nodes, _)) = self.dump_tree(400, true, true)
-                        && let Some(found) = nodes.into_iter().find(|n| {
-                            n.name.to_lowercase().contains(&text)
-                                || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
-                        })
+                        && nodes.iter().any(matches_text)
+                        && let Ok((fresh, _)) = self.dump_tree(400, true, false)
+                        && let Some(found) = fresh.into_iter().find(matches_text)
                     {
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
                     }
@@ -300,18 +314,25 @@ fn node_cache_path(serial: Option<&str>) -> PathBuf {
     std::env::temp_dir().join(format!("playdesk-adb-nodes-{key}.json"))
 }
 
-fn load_node_cache(path: &PathBuf) -> HashMap<u32, Node> {
+fn load_node_cache(path: &PathBuf) -> (HashMap<u32, Node>, u32) {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return HashMap::new();
+        return (HashMap::new(), 1);
     };
-    let Ok(nodes) = serde_json::from_str::<Vec<Node>>(&raw) else {
-        return HashMap::new();
-    };
-    nodes.into_iter().map(|n| (n.id, n)).collect()
+    if let Ok(cache) = serde_json::from_str::<AndroidNodeCache>(&raw) {
+        let map = cache.nodes.into_iter().map(|n| (n.id, n)).collect();
+        return (map, cache.next_id.max(1));
+    }
+    if let Ok(nodes) = serde_json::from_str::<Vec<Node>>(&raw) {
+        let next = nodes.iter().map(|n| n.id).max().and_then(|m| m.checked_add(1)).unwrap_or(1);
+        let map = nodes.into_iter().map(|n| (n.id, n)).collect();
+        return (map, next);
+    }
+    (HashMap::new(), 1)
 }
 
-fn save_node_cache(path: &PathBuf, nodes: &[Node]) {
-    if let Ok(json) = serde_json::to_string(nodes) {
+fn save_node_cache(path: &PathBuf, next_id: u32, nodes: &[Node]) {
+    let cache = AndroidNodeCache { next_id, nodes: nodes.to_vec() };
+    if let Ok(json) = serde_json::to_string(&cache) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, path);
@@ -366,9 +387,14 @@ fn parse_bounds(s: &str) -> Option<[i32; 4]> {
     Some([nums[0], nums[1], (nums[2] - nums[0]).max(0), (nums[3] - nums[1]).max(0)])
 }
 
+#[cfg(test)]
 pub fn parse_uiautomator_xml(xml: &str, include_all: bool) -> Vec<Node> {
+    parse_uiautomator_xml_from(xml, include_all, 1)
+}
+
+pub fn parse_uiautomator_xml_from(xml: &str, include_all: bool, start_id: u32) -> Vec<Node> {
     let mut out = Vec::new();
-    let mut id_counter: u32 = 1;
+    let mut id_counter: u32 = start_id.max(1);
     let mut depth: u16 = 0;
     let mut pos = 0;
     while let Some(rel) = xml[pos..].find('<') {
@@ -503,9 +529,14 @@ mod tests {
             actions: vec!["invoke".into()],
             pid: None,
         }];
-        save_node_cache(&path, &sample);
+        save_node_cache(&path, 51, &sample);
         let drv = Android::new(Some(serial));
         assert_eq!(drv.node_center(1).unwrap(), (250, 250));
+        assert_eq!(drv.next_id, 51);
+        // Subsequent tree numbering continues from 51 so stale ID 1 is never reused
+        let xml = r#"<hierarchy><node class="android.widget.Button" text="DeleteAll" clickable="true" bounds="[0,0][100,50]" /></hierarchy>"#;
+        let next_nodes = parse_uiautomator_xml_from(xml, false, drv.next_id);
+        assert_eq!(next_nodes[0].id, 51);
         let _ = std::fs::remove_file(&path);
     }
 

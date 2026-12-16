@@ -42,7 +42,7 @@ id = "web"
 platform = "web"
 label = "Web (WASM)"
 runner = "local"
-description = "Build WebAssembly bundle and publish to /web-preview/"
+description = "Build WebAssembly bundle and publish to the isolated Web Preview port"
 
 [[targets]]
 id = "windows"

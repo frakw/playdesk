@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
@@ -109,7 +109,7 @@ fn default_targets() -> Vec<TargetSpec> {
             platform: "web".into(),
             label: "Web (WASM)".into(),
             runner: "local".into(),
-            description: "Build WebAssembly bundle and publish to /web-preview/".into(),
+            description: "Build WebAssembly bundle and publish to the isolated Web Preview port".into(),
         },
         TargetSpec {
             id: "windows".into(),
@@ -326,10 +326,11 @@ struct HubState {
     repo_dir: PathBuf,
     scripts_dir: PathBuf,
     token: String,
-    sessions: Mutex<HashSet<String>>,
+    /// Active Hub sessions in FIFO insertion order (oldest evicted first at MAX_ACTIVE_SESSIONS)
+    sessions: Mutex<VecDeque<String>>,
     /// Single-use preview ticket -> (created_at, parent hub session_id if minted from cookie)
     preview_tickets: Mutex<HashMap<String, (Instant, Option<String>)>>,
-    /// Active preview session -> parent hub session_id (revoked together on hub logout)
+    /// Active preview session -> parent hub session_id (revoked together on hub logout/eviction)
     preview_sessions: Mutex<HashMap<String, Option<String>>>,
     port: u16,
     preview_port: u16,
@@ -716,6 +717,24 @@ struct LoginReq {
     token: String,
 }
 
+async fn revoke_session(state: &HubState, sid: &str) {
+    {
+        let mut sessions = state.sessions.lock().await;
+        sessions.retain(|s| !ct_eq(s, sid));
+    }
+    state
+        .preview_tickets
+        .lock()
+        .await
+        .retain(|_, (_, owner)| owner.as_deref().is_none_or(|o| !ct_eq(o, sid)));
+    state
+        .preview_sessions
+        .lock()
+        .await
+        .retain(|_, owner| owner.as_deref().is_none_or(|o| !ct_eq(o, sid)));
+    let _ = state.session_revoked_tx.send(sid.to_string());
+}
+
 async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, Json(req): Json<LoginReq>) -> Response {
     if !check_origin(&headers) {
         return forbidden_origin();
@@ -724,15 +743,19 @@ async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, 
         return unauthorized();
     }
     let sid = new_session_id();
-    {
+    let evicted: Vec<String> = {
         let mut sessions = state.sessions.lock().await;
-        if sessions.len() >= MAX_ACTIVE_SESSIONS {
-            let evicted: Vec<String> = sessions.drain().collect();
-            for old in evicted {
-                let _ = state.session_revoked_tx.send(old);
+        let mut out = Vec::new();
+        while sessions.len() >= MAX_ACTIVE_SESSIONS {
+            if let Some(oldest) = sessions.pop_front() {
+                out.push(oldest);
             }
         }
-        sessions.insert(sid.clone());
+        sessions.push_back(sid.clone());
+        out
+    };
+    for old in evicted {
+        revoke_session(&state, &old).await;
     }
     let cookie = format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
@@ -747,10 +770,7 @@ async fn api_auth_logout(State(state): State<Arc<HubState>>, headers: HeaderMap)
         return forbidden_origin();
     }
     if let Some(sid) = extract_session_cookie(&headers) {
-        state.sessions.lock().await.remove(&sid);
-        state.preview_tickets.lock().await.retain(|_, (_, owner)| owner.as_deref() != Some(sid.as_str()));
-        state.preview_sessions.lock().await.retain(|_, owner| owner.as_deref() != Some(sid.as_str()));
-        let _ = state.session_revoked_tx.send(sid);
+        revoke_session(&state, &sid).await;
     }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
@@ -1987,7 +2007,7 @@ async fn main() {
         repo_dir,
         scripts_dir,
         token,
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Mutex::new(VecDeque::new()),
         preview_tickets: Mutex::new(HashMap::new()),
         preview_sessions: Mutex::new(HashMap::new()),
         port,
@@ -2122,7 +2142,7 @@ mod tests {
             repo_dir: data_dir.clone(),
             scripts_dir: data_dir.join("scripts"),
             token: token.into(),
-            sessions: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(VecDeque::new()),
             preview_tickets: Mutex::new(HashMap::new()),
             preview_sessions: Mutex::new(HashMap::new()),
             port: 8080,
