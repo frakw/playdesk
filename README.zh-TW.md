@@ -27,12 +27,12 @@ Playdesk 將 **原生系統無障礙驅動**（`playdesk`）、**App 內嵌探�
 
 | 平台 | 介面樹與語意操作 | 合成輸入（`click`/`type`/`key`） | 截圖（`shot`） | 效能 / `playdesk-probe` | `playdesk-hub` 建置與驗證 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | 支援（UI Automation：`invoke`/`toggle`/`select`/`set_value`） | 支援（`SendInput`） | 支援（PrintWindow / GDI） | 支援（PDH/DXGI + Probe） | 支援（遠端 Windows Worker `.exe`） |
-| **Linux** | 支援（AT-SPI，CI 具 Xvfb+GTK3 端對端測試） | 規劃中（XTest / Wayland portal） | 規劃中（可搭 Xvfb / Probe） | 支援（`/proc` + Probe） | 支援（本機 Runner + Docker Xvfb） |
-| **macOS** | 支援（Accessibility JXA：`AXPress`、`AXValue` `set_value`） | 支援（CGEvent / System Events） | 支援（`screencapture -l <視窗ID>`） | 支援（`ps` + Probe） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
-| **Android** | 支援（`uiautomator` XML＋CLI 節點快取持久化） | 支援（`adb input`，已做完整 shell 引號跳脫） | 支援（`adb exec-out screencap -p`） | 支援（`dumpsys meminfo` + Probe） | 支援（本機 APK + KVM 模擬器） |
-| **iOS** | 透過 `playdesk-probe`（App 內嵌） | 透過 `playdesk-probe` 動作 | 由 macOS Worker 擷取模擬器截圖 | 透過 `playdesk-probe` | 支援（macOS Worker：模擬器 + `.ipa`） |
-| **Web (WASM)** | DOM 請用 Playwright；Canvas 可搭 Probe | 請用 Playwright | 由 Hub 託管 `/web-preview/` | 透過 `playdesk-probe` | 支援（WASM 打包 + 預覽託管） |
+| **Windows** | 支援（UI Automation：`invoke`/`toggle`/`select`/`set_value`） | 支援（`SendInput`） | 支援（PrintWindow / GDI） | 支援（PDH/DXGI + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 Windows Worker `.exe`） |
+| **Linux** | 支援（AT-SPI，CI 具 Xvfb+GTK3 端對端測試） | X11 支援（`xdotool`；Wayland 規劃中） | X11 支援（`import`/`scrot`；Wayland 規劃中） | 支援（`/proc` + 本機 Probe IPC 與 HubLogSink） | 支援（本機 Runner + Docker Xvfb） |
+| **macOS** | 支援（Accessibility JXA：`AXPress`、`AXValue` `set_value`） | 支援（CGEvent / System Events） | 支援（`screencapture -l <CGWindowID>`） | 支援（`ps` + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
+| **Android** | 支援（`uiautomator` XML＋CLI 節點快取持久化） | 支援（`adb input`，完整 shell 引號跳脫） | 支援（`adb exec-out screencap -p`） | `dumpsys meminfo` + `HubLogSink` 實機日誌回傳 | 支援（本機 APK + KVM 模擬器） |
+| **iOS** | 無系統自動化驅動（改走模擬器與 Hub） | 無系統自動化驅動 | 由 macOS Worker 擷取模擬器截圖 | `HubLogSink` 實機日誌與當機回傳 | 支援（macOS Worker：模擬器 + `.ipa`） |
+| **Web (WASM)** | DOM 請用 Playwright | 請用 Playwright | 由 Hub 沙盒託管 `/web-preview/` | 瀏覽器 Console / Hub 建置紀錄 | 支援（WASM 打包 + 沙盒預覽託管） |
 
 ---
 
@@ -70,7 +70,7 @@ Playdesk Win UIA（無頭環境）    ██████████████
   <img src="docs/assets/architecture.svg" alt="Playdesk 跨平台系統架構圖：AI 代理、SSH/ADB/Probe、6 大目標系統與實機日誌回傳閉環" width="960">
 </p>
 
-1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`~3.7 MB`），整合 Windows UIA、Linux AT-SPI（合成輸入／截圖規劃中）、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
+1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`~3.7 MB`），整合 Windows UIA、Linux AT-SPI + X11（Wayland 規劃中）、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
 2. **`crates/playdesk-probe`**：專為 GPUI / egui / Skia 等自繪 GPU 框架打造的內嵌效能與語意探針，即時輸出 `FPS`、`p50/p95/p99`、輸入延遲、自訂語意樹與具名動作。
 3. **`crates/playdesk-hub`**：TOML 設定驅動的 Rust (`axum`) 網頁控制台（`2.4 MB`），提供 SSE 即時日誌、反向連線 macOS / Windows 建置機、一鍵全平台建置與 **Side-by-Side Comparison** 並排對比。
 4. **`lab/`**：無頭 Linux（Xvfb + AT-SPI）容器與 KVM Android 模擬器腳本。

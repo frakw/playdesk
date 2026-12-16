@@ -7,11 +7,17 @@
 
 use crate::pipe;
 use crate::proto::{Request, Response};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use interprocess::local_socket::{ListenerOptions, prelude::*};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 pub mod android;
 #[cfg(target_os = "linux")]
@@ -69,9 +75,69 @@ pub fn dispatch(plat: &mut dyn Platform, method: &str, params: &Value) -> Result
 }
 
 struct HostCmd {
+    conn_id: u64,
     method: String,
     params: Value,
     reply: mpsc::SyncSender<Result<Value>>,
+}
+
+/// Tracks tree snapshot generations across concurrent connections so one client refreshing
+/// `tree`/`windows` causes stale `invoke`/`set_value`/etc. calls from another client to fail
+/// loudly instead of acting on the wrong element.
+struct HostDispatcher {
+    tree_gen: u64,
+    conn_gen: HashMap<u64, u64>,
+}
+
+impl HostDispatcher {
+    fn new() -> Self {
+        Self { tree_gen: 0, conn_gen: HashMap::new() }
+    }
+
+    fn needs_fresh_id(method: &str, params: &Value) -> bool {
+        match method {
+            "invoke" | "toggle" | "select" | "focus" | "set_value" => true,
+            "click" | "shot" | "type" => params.get("id").is_some(),
+            _ => false,
+        }
+    }
+
+    fn execute(&mut self, plat: &mut dyn Platform, conn_id: u64, method: &str, params: &Value) -> Result<Value> {
+        if Self::needs_fresh_id(method, params) {
+            if let Some(req_gen) = params.get("tree_gen").and_then(Value::as_u64)
+                && req_gen != self.tree_gen
+            {
+                bail!("stale element id (requested tree_gen {req_gen}, current {}); re-run `tree`", self.tree_gen);
+            }
+            if let Some(&seen_gen) = self.conn_gen.get(&conn_id)
+                && seen_gen != self.tree_gen
+            {
+                bail!(
+                    "stale element id: another client refreshed the UI tree (your gen {seen_gen}, current {}); re-run `tree`",
+                    self.tree_gen
+                );
+            }
+        }
+
+        let mut res = dispatch(plat, method, params)?;
+        if matches!(method, "tree" | "windows") {
+            self.tree_gen += 1;
+            self.conn_gen.insert(conn_id, self.tree_gen);
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("tree_gen".into(), json!(self.tree_gen));
+            }
+        }
+        Ok(res)
+    }
+
+    fn forget_conn(&mut self, conn_id: u64) {
+        self.conn_gen.remove(&conn_id);
+    }
+}
+
+enum HostMsg {
+    Cmd(HostCmd),
+    Disconnect(u64),
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -98,8 +164,9 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     let listener = ListenerOptions::new().name(pipe::pipe_name()?).create_sync()?;
     eprintln!("playdesk host: listening for {}", pipe::user_name());
 
-    let (tx, rx) = mpsc::channel::<HostCmd>();
+    let (tx, rx) = mpsc::channel::<HostMsg>();
     let accept_token = Arc::clone(&token);
+    let next_conn_id = Arc::new(AtomicU64::new(1));
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let conn = match conn {
@@ -111,22 +178,73 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
             };
             let tx_c = tx.clone();
             let tok_c = Arc::clone(&accept_token);
+            let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
-                if let Err(e) = serve_connection(conn, &tok_c, &tx_c) {
+                if let Err(e) = serve_connection(conn, cid, &tok_c, &tx_c) {
                     eprintln!("connection: {e}");
                 }
+                let _ = tx_c.send(HostMsg::Disconnect(cid));
             });
         }
     });
 
-    while let Ok(cmd) = rx.recv() {
-        let res = dispatch(plat.as_mut(), &cmd.method, &cmd.params);
-        let _ = cmd.reply.send(res);
+    let mut dispatcher = HostDispatcher::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            HostMsg::Cmd(cmd) => {
+                let res = dispatcher.execute(plat.as_mut(), cmd.conn_id, &cmd.method, &cmd.params);
+                let _ = cmd.reply.send(res);
+            }
+            HostMsg::Disconnect(cid) => dispatcher.forget_conn(cid),
+        }
     }
     Ok(())
 }
 
-fn serve_connection(conn: interprocess::local_socket::Stream, token: &str, tx: &mpsc::Sender<HostCmd>) -> Result<()> {
+fn send_cmd(tx: &mpsc::Sender<HostMsg>, conn_id: u64, method: String, params: Value) -> Result<Value> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send(HostMsg::Cmd(HostCmd {
+        conn_id,
+        method,
+        params,
+        reply: reply_tx,
+    }))
+    .map_err(|_| anyhow::anyhow!("host shutting down"))?;
+    reply_rx.recv().map_err(|_| anyhow::anyhow!("host worker dropped reply"))?
+}
+
+/// Non-blocking `wait`: polls `tree` in short steps and sleeps on the connection thread between
+/// polls so other connected clients are never blocked on the platform thread.
+fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value) -> Result<Value> {
+    let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
+    let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
+    let mut tree_params = params.clone();
+    if let Some(obj) = tree_params.as_object_mut() {
+        obj.entry("all".to_string()).or_insert(json!(true));
+    }
+    let start = Instant::now();
+    loop {
+        if let Ok(v) = send_cmd(tx, conn_id, "tree".into(), tree_params.clone())
+            && let Some(nodes) = v.get("nodes").and_then(Value::as_array)
+            && let Some(found) = nodes.iter().find(|n| {
+                n.get("name").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
+                    || n.get("value").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
+            })
+        {
+            return Ok(json!({
+                "node": found,
+                "elapsed_ms": start.elapsed().as_millis() as u64,
+                "tree_gen": v.get("tree_gen").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if start.elapsed() >= timeout {
+            bail!("timed out waiting for `{text}`");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn serve_connection(conn: interprocess::local_socket::Stream, conn_id: u64, token: &str, tx: &mpsc::Sender<HostMsg>) -> Result<()> {
     let mut reader = BufReader::new(conn);
     let mut authed = false;
     let mut line = String::new();
@@ -146,25 +264,14 @@ fn serve_connection(conn: interprocess::local_socket::Stream, token: &str, tx: &
                 }
             }
             Ok(req) if !authed => Response::err(req.id, "say hello with the token first"),
-            Ok(req) => {
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                if tx
-                    .send(HostCmd {
-                        method: req.method,
-                        params: req.params,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    Response::err(req.id, "host shutting down")
-                } else {
-                    match reply_rx.recv() {
-                        Ok(Ok(v)) => Response::ok(req.id, v),
-                        Ok(Err(e)) => Response::err(req.id, format!("{e:#}")),
-                        Err(_) => Response::err(req.id, "host worker dropped reply"),
-                    }
-                }
-            }
+            Ok(req) if req.method == "wait" => match run_wait_nonblocking(tx, conn_id, &req.params) {
+                Ok(v) => Response::ok(req.id, v),
+                Err(e) => Response::err(req.id, format!("{e:#}")),
+            },
+            Ok(req) => match send_cmd(tx, conn_id, req.method, req.params) {
+                Ok(v) => Response::ok(req.id, v),
+                Err(e) => Response::err(req.id, format!("{e:#}")),
+            },
         };
         let mut out = serde_json::to_string(&resp)?;
         out.push('\n');
@@ -185,33 +292,38 @@ mod tests {
     impl Platform for EchoPlatform {
         fn handle(&mut self, method: &str, params: &Value) -> Result<Value> {
             self.calls += 1;
+            if method == "tree" {
+                return Ok(json!({
+                    "nodes": [{ "id": 1, "name": "Demo Button", "value": null }],
+                    "truncated": false
+                }));
+            }
             Ok(json!({ "method": method, "calls": self.calls, "params": params }))
         }
     }
 
     #[test]
     fn host_channel_serves_multiple_concurrent_clients() {
-        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let (tx, rx) = mpsc::channel::<HostMsg>();
         let worker = std::thread::spawn(move || {
             let mut plat = EchoPlatform { calls: 0 };
-            while let Ok(cmd) = rx.recv() {
-                let res = dispatch(&mut plat, &cmd.method, &cmd.params);
-                let _ = cmd.reply.send(res);
+            let mut disp = HostDispatcher::new();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    HostMsg::Cmd(cmd) => {
+                        let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
+                        let _ = cmd.reply.send(res);
+                    }
+                    HostMsg::Disconnect(cid) => disp.forget_conn(cid),
+                }
             }
         });
 
         let mut handles = Vec::new();
-        for i in 0..4 {
+        for i in 1..=4u64 {
             let tx_c = tx.clone();
             handles.push(std::thread::spawn(move || {
-                let (rtx, rrx) = mpsc::sync_channel(1);
-                tx_c.send(HostCmd {
-                    method: "ping".into(),
-                    params: json!({ "client": i }),
-                    reply: rtx,
-                })
-                .unwrap();
-                let v = rrx.recv().unwrap().unwrap();
+                let v = send_cmd(&tx_c, i, "ping".into(), json!({ "client": i })).unwrap();
                 assert_eq!(v["params"]["client"], i);
             }));
         }
@@ -219,6 +331,53 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stale_tree_gen_rejects_cross_client_invoke() {
+        let mut plat = EchoPlatform { calls: 0 };
+        let mut disp = HostDispatcher::new();
+        let t1 = disp.execute(&mut plat, 1, "tree", &json!({})).unwrap();
+        assert_eq!(t1["tree_gen"], 1);
+        // Client 2 refreshes tree on a different window -> tree_gen advances to 2
+        let t2 = disp.execute(&mut plat, 2, "tree", &json!({})).unwrap();
+        assert_eq!(t2["tree_gen"], 2);
+        // Client 1's invoke using stale gen 1 MUST be rejected instead of acting on Client 2's elements
+        let err = disp.execute(&mut plat, 1, "invoke", &json!({ "id": 1 })).unwrap_err();
+        assert!(err.to_string().contains("stale element id"), "{err}");
+        // Client 2's invoke with fresh gen 2 succeeds
+        assert!(disp.execute(&mut plat, 2, "invoke", &json!({ "id": 1 })).is_ok());
+    }
+
+    #[test]
+    fn nonblocking_wait_allows_other_clients_immediately() {
+        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let worker = std::thread::spawn(move || {
+            let mut plat = EchoPlatform { calls: 0 };
+            let mut disp = HostDispatcher::new();
+            while let Ok(msg) = rx.recv() {
+                if let HostMsg::Cmd(cmd) = msg {
+                    let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
+                    let _ = cmd.reply.send(res);
+                }
+            }
+        });
+
+        let tx_wait = tx.clone();
+        let wait_handle = std::thread::spawn(move || {
+            let res = run_wait_nonblocking(&tx_wait, 1, &json!({ "text": "never-exists", "timeout_ms": 600 }));
+            assert!(res.is_err());
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        let ping = send_cmd(&tx, 2, "ping".into(), json!({})).unwrap();
+        assert_eq!(ping["method"], "ping");
+        assert!(t0.elapsed() < Duration::from_millis(200), "wait blocked other client: {:?}", t0.elapsed());
+
+        wait_handle.join().unwrap();
+        drop(tx);
         worker.join().unwrap();
     }
 }

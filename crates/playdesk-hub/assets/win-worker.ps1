@@ -61,6 +61,40 @@ function Send-Log([string]$JobId, [string[]]$Lines, [string]$Summary = $null) {
     } catch {}
 }
 
+function Invoke-WithHeartbeat([string]$JobId, [string]$Exe, [string[]]$ArgsList, [string]$WorkDirPath) {
+    $outFile = Join-Path $env:TEMP "playdesk-out-$JobId.log"
+    $errFile = Join-Path $env:TEMP "playdesk-err-$JobId.log"
+    Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
+    $proc = Start-Process -FilePath $Exe -ArgumentList $ArgsList -WorkingDirectory $WorkDirPath `
+        -RedirectStandardOutput $outFile -RedirectStandardError $errFile -NoNewWindow -PassThru
+    $lastHb = Get-Date
+    $sentLines = 0
+    while (-not $proc.HasExited) {
+        Start-Sleep -Milliseconds 1000
+        if (((Get-Date) - $lastHb).TotalSeconds -ge 15) {
+            Send-Heartbeat "busy" $JobId
+            $lastHb = Get-Date
+        }
+        $combined = @()
+        if (Test-Path $outFile) { $combined += (Get-Content $outFile -ErrorAction SilentlyContinue) }
+        if (Test-Path $errFile) { $combined += (Get-Content $errFile -ErrorAction SilentlyContinue) }
+        if ($combined.Count -gt $sentLines) {
+            $chunk = $combined[$sentLines..($combined.Count - 1)]
+            $sentLines = $combined.Count
+            Send-Log $JobId $chunk
+        }
+    }
+    $proc.WaitForExit()
+    $combined = @()
+    if (Test-Path $outFile) { $combined += (Get-Content $outFile -ErrorAction SilentlyContinue) }
+    if (Test-Path $errFile) { $combined += (Get-Content $errFile -ErrorAction SilentlyContinue) }
+    if ($combined.Count -gt $sentLines) {
+        Send-Log $JobId $combined[$sentLines..($combined.Count - 1)]
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
+    return $proc.ExitCode
+}
+
 function Run-WindowsBuild([string]$JobId) {
     Send-Log $JobId @("==> Syncing source snapshot from hub...") "Downloading source..."
     $tmp = Join-Path $env:TEMP "playdesk-win-$JobId"
@@ -75,24 +109,18 @@ function Run-WindowsBuild([string]$JobId) {
         $env:PLAYDESK_JOB_ID = $JobId
 
         $scriptPath = Join-Path $srcDir $BuildScript
-        Push-Location $srcDir
         if (Test-Path $scriptPath) {
             Send-Log $JobId @("==> Running repository build script: $BuildScript") "Building Windows target..."
-            $logOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath 2>&1 | ForEach-Object { "$_" }
+            $rc = Invoke-WithHeartbeat $JobId "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptPath) $srcDir
         } else {
             Send-Log $JobId @("==> No $BuildScript found; running default 'cargo build --release'") "Running cargo build --release..."
-            $logOut = & cargo build --release 2>&1 | ForEach-Object { "$_" }
-            if ($LASTEXITCODE -eq 0) {
+            $rc = Invoke-WithHeartbeat $JobId "cargo" @("build", "--release") $srcDir
+            if ($rc -eq 0) {
                 Get-ChildItem (Join-Path $env:CARGO_TARGET_DIR "release") -Filter "*.exe" -ErrorAction SilentlyContinue |
                     ForEach-Object { Copy-Item $_.FullName $outDir }
             }
         }
-        $rc = $LASTEXITCODE
-        Pop-Location
 
-        if ($logOut) {
-            Send-Log $JobId ($logOut | Select-Object -Last 80)
-        }
         if ($rc -ne 0) {
             return @{ code = $rc; summary = "Windows build failed (exit $rc)" }
         }

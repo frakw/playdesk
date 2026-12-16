@@ -158,7 +158,8 @@ else {{
 ObjC.import('CoreGraphics');
 const wantTitle = {win_filter}.toLowerCase();
 const wantPid = {pid_filter};
-const list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID)) || [];
+const rawRef = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID);
+const list = rawRef ? (ObjC.deepUnwrap(ObjC.castRefToObject(rawRef)) || []) : [];
 let found = null;
 for (const w of list) {{
   if ((w.kCGWindowLayer || 0) !== 0) continue;
@@ -245,33 +246,43 @@ impl Platform for Mac {
             }
             "invoke" => {
                 let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
-                // Try native AXPress semantic action first; fall back to coordinate click if unavailable.
-                if let Ok(res) = self.perform_ax_on_node(
+                // Perform native AXPress / AX click on the resolved node. If the UI tree changed,
+                // surface the error immediately instead of silently clicking stale coordinates.
+                let res = self.perform_ax_on_node(
                     id,
                     r#"
 try {
   el.actions.byName("AXPress").perform();
   "ax_press";
-} catch (e) {
-  el.click();
-  "ax_click";
+} catch (e1) {
+  try {
+    el.click();
+    "ax_click";
+  } catch (e2) {
+    let pos = [0, 0], sz = [0, 0];
+    try { pos = el.position(); sz = el.size(); } catch (e3) {}
+    JSON.stringify({ fallback: [ (pos[0] + sz[0] / 2) | 0, (pos[1] + sz[1] / 2) | 0 ] });
+  }
 }
 "#,
-                ) {
-                    return Ok(json!({ "ok": format!("invoked #{id} ({res})") }));
-                }
-                let n = self.nodes.get(&id).with_context(|| format!("unknown id {id}; run tree first"))?;
-                let (x, y) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
-                let script = format!(
-                    r#"ObjC.import('CoreGraphics');
+                )?;
+                if let Ok(v) = serde_json::from_str::<Value>(&res)
+                    && let Some(arr) = v.get("fallback").and_then(Value::as_array)
+                    && arr.len() == 2
+                {
+                    let (x, y) = (arr[0].as_i64().unwrap_or(0) as i32, arr[1].as_i64().unwrap_or(0) as i32);
+                    let script = format!(
+                        r#"ObjC.import('CoreGraphics');
 const p = {{x: {x}, y: {y}}};
 const down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p, $.kCGMouseButtonLeft);
 const up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p, $.kCGMouseButtonLeft);
 $.CGEventPost($.kCGHIDEventTap, down);
 $.CGEventPost($.kCGHIDEventTap, up);"#
-                );
-                Self::run_jxa(&script)?;
-                Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
+                    );
+                    Self::run_jxa(&script)?;
+                    return Ok(json!({ "ok": format!("clicked live bounds ({x}, {y})") }));
+                }
+                Ok(json!({ "ok": format!("invoked #{id} ({res})") }))
             }
             "click" => {
                 let (x, y) = if let Some(id) = p.get("id").and_then(Value::as_u64) {
@@ -325,7 +336,10 @@ try {{
                 let text = p.get("text").or_else(|| p.get("value")).and_then(Value::as_str).context("missing text")?;
                 let escaped = serde_json::to_string(text)?;
                 if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let _ = self.perform_ax_on_node(id as u32, "procs[0].frontmost = true; try { el.focused = true; } catch (e) { el.click(); }");
+                    self.perform_ax_on_node(
+                        id as u32,
+                        "procs[0].frontmost = true; try { el.focused = true; } catch (e) { el.click(); }",
+                    )?;
                 }
                 Self::run_jxa(&format!(r#"Application("System Events").keystroke({escaped});"#))?;
                 Ok(json!({ "ok": "typed" }))
@@ -352,17 +366,27 @@ try {{
                 let out_path = p.get("path").and_then(Value::as_str).map(std::path::PathBuf::from).unwrap_or_else(|| tmp.clone());
                 let mut cmd = Command::new("screencapture");
                 cmd.arg("-x");
-                if let Some(id) = p.get("id").and_then(Value::as_u64)
-                    && let Some(n) = self.nodes.get(&(id as u32))
-                {
+                if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let n = self.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
                     cmd.args(["-R", &format!("{},{},{},{}", n.rect[0], n.rect[1], n.rect[2], n.rect[3])]);
                 } else {
                     let win = p.get("window").and_then(Value::as_str);
                     let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
-                    if (win.is_some() || pid.is_some())
-                        && let Some(wid) = self.resolve_cg_window_id(win, pid)
-                    {
-                        cmd.args(["-l", &wid.to_string()]);
+                    if win.is_some() || pid.is_some() {
+                        if let Some(wid) = self.resolve_cg_window_id(win, pid) {
+                            cmd.args(["-l", &wid.to_string()]);
+                        } else {
+                            // Fall back to window bounds from Accessibility rather than silently capturing full screen
+                            let want = win.map(str::to_lowercase);
+                            let matched = self.list_windows()?.into_iter().find(|w| {
+                                pid.is_none_or(|p_id| w.pid == Some(p_id))
+                                    && want.as_ref().is_none_or(|t| w.name.to_lowercase().contains(t))
+                            });
+                            let Some(w) = matched else {
+                                bail!("target window not found for screenshot");
+                            };
+                            cmd.args(["-R", &format!("{},{},{},{}", w.rect[0], w.rect[1], w.rect[2], w.rect[3])]);
+                        }
                     }
                 }
                 cmd.arg(&out_path);

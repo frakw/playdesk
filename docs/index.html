@@ -338,7 +338,7 @@
         </tbody>
       </table>
     </div>
-    <p class="note" data-i18n="bench_note">Capture timings exclude LLM/VLM inference time. Reproduce probe numbers locally via ./bench/run.sh. Linux native synthetic input/screenshot are Planned; see the Platform Capability Matrix in README.md for per-OS support.</p>
+    <p class="note" data-i18n="bench_note">Capture timings exclude LLM/VLM inference time. Reproduce probe numbers locally via ./bench/run.sh. Linux supports AT-SPI + X11 (xdotool/import), while Wayland native portals are planned; see README.md for the full Platform Capability Matrix.</p>
   </section>
 
   <section id="hub">
@@ -539,7 +539,7 @@ const I18N = {
     row_headless: '無頭 / 鎖定螢幕執行', val_head_good: '完全支援（UIA Invoke、Xvfb、KVM Android）', val_head_bad: '必須佔用可見桌面與實體游標',
     row_perf: '幀率與 GPU 資源量測', val_perf_bad: '無法從截圖量測真實幀時間與記憶體',
     row_sec: '網路暴露面', val_sec_good: '本機 per-user pipe + Token，複用現有 SSH', val_sec_bad: '常需額外開 VNC / RDP / HTTP 服務埠',
-    bench_note: '延遲僅計擷取／傳輸耗時（不含 LLM 推論時間），可執行 ./bench/run.sh 本機重現；Linux 原生合成輸入與截圖規劃中，詳見 README 平台能力表。',
+    bench_note: '延遲僅計擷取／傳輸耗時（不含 LLM 推論時間），可執行 ./bench/run.sh 本機重現；Linux 支援 AT-SPI 與 X11（Wayland 規劃中），詳見 README 平台能力表。',
     feat_title: '三個緊密協作的核心模組', feat_sub: '可單獨使用輕量 CLI/MCP、在自繪 GPU App 嵌入探針，或架設完整的 6 平台建置與對比控制台。',
     c1_desc: '單一 Rust 執行檔統一驅動 Windows UIA、Linux AT-SPI、macOS Accessibility 與原生 Android（--adb），內建標準 stdio MCP Server。',
     c2_desc: '專為 GPUI、egui、Skia 等自繪 GPU 框架打造，即時回報 FPS、p50/p95/p99 幀耗時、掉幀數、自訂語意節點與具名動作。',

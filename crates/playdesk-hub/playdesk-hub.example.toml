@@ -4,7 +4,8 @@
 
 [hub]
 project_name = "My App"
-bind = "0.0.0.0:8080"
+# Localhost by default for safety; set "0.0.0.0:8080" only on trusted private LANs or Tailscale/WireGuard.
+bind = "127.0.0.1:8080"
 repo_dir = "."
 data_dir = "./data"
 scripts_dir = "./scripts"

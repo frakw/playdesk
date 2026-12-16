@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
@@ -46,6 +46,8 @@ const MAX_JOBS_IN_MEMORY: usize = 200;
 const WORKER_OFFLINE_SECS: u64 = 20;
 const WORKER_STALE_JOB_SECS: u64 = 60;
 const SESSION_COOKIE_NAME: &str = "playdesk_session";
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const WEB_PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; default-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'none'";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TargetSpec {
@@ -319,7 +321,7 @@ struct HubState {
     repo_dir: PathBuf,
     scripts_dir: PathBuf,
     token: String,
-    session_token: String,
+    sessions: Mutex<HashSet<String>>,
     port: u16,
     jobs: Mutex<Vec<Job>>,
     workers: Mutex<HashMap<String, WorkerRecord>>,
@@ -443,11 +445,26 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn derive_session_token(token: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"playdesk-hub-session-v1:");
-    h.update(token.as_bytes());
-    hex::encode(h.finalize())
+fn new_session_id() -> String {
+    let mut raw = [0u8; 32];
+    let _ = getrandom::fill(&mut raw);
+    hex::encode(raw)
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for hv in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hv.to_str() else { continue };
+        for pair in raw.split(';') {
+            let pair = pair.trim();
+            if let Some(val) = pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn is_safe_id(id: &str) -> bool {
@@ -482,23 +499,31 @@ fn check_token(headers: &HeaderMap, expected: &str) -> bool {
         .is_some_and(|t| ct_eq(t, expected))
 }
 
-fn check_session_cookie(headers: &HeaderMap, expected_session: &str) -> bool {
-    for hv in headers.get_all(header::COOKIE) {
-        let Ok(raw) = hv.to_str() else { continue };
-        for pair in raw.split(';') {
-            let pair = pair.trim();
-            if let Some(val) = pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
-                && ct_eq(val.trim(), expected_session)
-            {
-                return true;
-            }
-        }
-    }
-    false
+async fn check_session_cookie(headers: &HeaderMap, state: &HubState) -> bool {
+    let Some(candidate) = extract_session_cookie(headers) else {
+        return false;
+    };
+    let sessions = state.sessions.lock().await;
+    sessions.iter().any(|active| ct_eq(active, &candidate))
 }
 
-fn check_auth(headers: &HeaderMap, state: &HubState) -> bool {
-    check_token(headers, &state.token) || check_session_cookie(headers, &state.session_token)
+async fn check_auth(headers: &HeaderMap, state: &HubState) -> bool {
+    check_token(headers, &state.token) || check_session_cookie(headers, state).await
+}
+
+async fn touch_worker_by_job(state: &HubState, job_id: &str) {
+    let worker_id = {
+        let jobs = state.jobs.lock().await;
+        jobs.iter().find(|j| j.id == job_id).and_then(|j| j.worker_id.clone())
+    };
+    if let Some(wid) = worker_id {
+        let mut workers = state.workers.lock().await;
+        if let Some(w) = workers.get_mut(&wid) {
+            w.last_seen = Utc::now();
+            w.last_seen_mono = Some(Instant::now());
+            w.online = true;
+        }
+    }
 }
 
 fn check_origin(headers: &HeaderMap) -> bool {
@@ -510,6 +535,9 @@ fn check_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -679,7 +707,15 @@ async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     if !ct_eq(req.token.trim(), &state.token) {
         return unauthorized();
     }
-    let cookie = format!("{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/", state.session_token);
+    let sid = new_session_id();
+    {
+        let mut sessions = state.sessions.lock().await;
+        if sessions.len() >= MAX_ACTIVE_SESSIONS {
+            sessions.clear();
+        }
+        sessions.insert(sid.clone());
+    }
+    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -687,9 +723,12 @@ async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     resp
 }
 
-async fn api_auth_logout(headers: HeaderMap) -> Response {
+async fn api_auth_logout(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
     if !check_origin(&headers) {
         return forbidden_origin();
+    }
+    if let Some(sid) = extract_session_cookie(&headers) {
+        state.sessions.lock().await.remove(&sid);
     }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
@@ -700,7 +739,10 @@ async fn api_auth_logout(headers: HeaderMap) -> Response {
 }
 
 async fn api_state(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     let local = state.local.lock().await.clone();
@@ -794,7 +836,10 @@ async fn api_state(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Re
 }
 
 async fn api_events(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     let rx = state.tx.subscribe();
@@ -814,7 +859,7 @@ async fn api_create_job(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     if !check_origin(&headers) {
         return forbidden_origin();
     }
-    if !check_auth(&headers, &state) {
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     let Some(spec) = state.target_spec(&req.target).cloned() else {
@@ -872,7 +917,7 @@ async fn api_cancel_job(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     if !check_origin(&headers) {
         return forbidden_origin();
     }
-    if !check_auth(&headers, &state) {
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     if !is_safe_id(&id) {
@@ -900,7 +945,10 @@ async fn api_cancel_job(State(state): State<Arc<HubState>>, headers: HeaderMap, 
 }
 
 async fn api_job_log(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     if !is_safe_id(&id) {
@@ -1021,6 +1069,7 @@ async fn api_worker_log(State(state): State<Arc<HubState>>, headers: HeaderMap, 
     if !is_safe_id(&id) {
         return bad_job_id();
     }
+    touch_worker_by_job(&state, &id).await;
     if let Some(sum) = req.summary {
         let mut jobs = state.jobs.lock().await;
         if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
@@ -1045,6 +1094,7 @@ async fn api_worker_complete(State(state): State<Arc<HubState>>, headers: Header
     if !is_safe_id(&id) {
         return bad_job_id();
     }
+    touch_worker_by_job(&state, &id).await;
     let final_status = if req.exit_code == 0 { JobStatus::Success } else { JobStatus::Failed };
     {
         let mut jobs = state.jobs.lock().await;
@@ -1092,6 +1142,7 @@ async fn api_worker_upload(
     if !is_safe_id(&id) {
         return bad_job_id();
     }
+    touch_worker_by_job(&state, &id).await;
     let job_exists = state.jobs.lock().await.iter().any(|j| j.id == id);
     if !job_exists {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown job id" }))).into_response();
@@ -1152,6 +1203,7 @@ async fn api_worker_metrics(
     if !is_safe_id(&id) {
         return bad_job_id();
     }
+    touch_worker_by_job(&state, &id).await;
     let mut found = false;
     {
         let mut jobs = state.jobs.lock().await;
@@ -1171,7 +1223,7 @@ async fn api_matrix_run(State(state): State<Arc<HubState>>, headers: HeaderMap) 
     if !check_origin(&headers) {
         return forbidden_origin();
     }
-    if !check_auth(&headers, &state) {
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     let workers: Vec<WorkerRecord> = state.workers.lock().await.values().cloned().collect();
@@ -1344,7 +1396,10 @@ async fn api_client_logs_query(
     headers: HeaderMap,
     Query(q): Query<ClientLogsQuery>,
 ) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     let limit = q.limit.unwrap_or(200).min(1000);
@@ -1422,26 +1477,39 @@ struct SetupQuery {
     url: Option<String>,
 }
 
-fn check_setup_auth(headers: &HeaderMap, q: &SetupQuery, state: &HubState) -> bool {
-    check_auth(headers, state) || q.token.as_deref().is_some_and(|t| ct_eq(t, &state.token))
+async fn check_setup_auth(headers: &HeaderMap, q: &SetupQuery, state: &HubState) -> bool {
+    check_token(headers, &state.token)
+        || q.token.as_deref().is_some_and(|t| ct_eq(t, &state.token))
+        || check_session_cookie(headers, state).await
 }
 
 async fn setup_mac_worker_py(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_setup_auth(&headers, &q, &state).await {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     ([(header::CONTENT_TYPE, "text/x-python; charset=utf-8")], MAC_WORKER_PY).into_response()
 }
 
 async fn setup_win_worker_ps1(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_setup_auth(&headers, &q, &state).await {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], WIN_WORKER_PS1).into_response()
 }
 
 async fn setup_install_mac_sh(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    // Never accept session cookies for install-mac.sh (it renders the raw Bearer token).
+    // Require the Bearer token directly via header or query parameter.
+    if !check_token(&headers, &state.token) && !q.token.as_deref().is_some_and(|t| ct_eq(t, &state.token)) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     let local = state.local.lock().await;
@@ -1476,24 +1544,45 @@ async fn serve_data_file(base: PathBuf, name: String, content_type: &'static str
 }
 
 async fn api_artifact_download(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     serve_data_file(state.data_dir.join("artifacts"), name, "application/octet-stream").await
 }
 
 async fn api_screenshot_view(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    if !check_auth(&headers, &state) {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
         return unauthorized();
     }
     serve_data_file(state.data_dir.join("screenshots"), name, "image/png").await
 }
 
-async fn require_auth_middleware(State(state): State<Arc<HubState>>, req: Request, next: Next) -> Response {
-    if !check_auth(req.headers(), &state) {
+async fn web_preview_sandbox_middleware(State(state): State<Arc<HubState>>, req: Request, next: Next) -> Response {
+    if !check_auth(req.headers(), &state).await {
         return unauthorized();
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    // Isolate previewed Web/WASM apps in an opaque (`null`) origin via CSP `sandbox` (no `allow-same-origin`)
+    // so untrusted/previewed JS cannot reuse the Hub session cookie or read `/api/*` or `/setup/*`.
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(WEB_PREVIEW_CSP),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 async fn local_runner_loop(state: Arc<HubState>) {
@@ -1679,7 +1768,7 @@ fn build_router(state: Arc<HubState>) -> Router {
     let web_preview_dir = state.data_dir.join("web-preview");
     let protected_web_preview = Router::new()
         .nest_service("/web-preview", ServeDir::new(web_preview_dir))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth_middleware));
+        .route_layer(middleware::from_fn_with_state(state.clone(), web_preview_sandbox_middleware));
 
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -1744,7 +1833,6 @@ async fn main() {
     let _ = std::fs::create_dir_all(&scripts_dir);
 
     let token = load_or_create_token(&data_dir);
-    let session_token = derive_session_token(&token);
     let jobs = load_jobs(&data_dir);
     let initial_local = collect_local_telemetry(&repo_dir, &data_dir).await;
     let (tx, _) = broadcast::channel(512);
@@ -1756,7 +1844,7 @@ async fn main() {
         repo_dir,
         scripts_dir,
         token,
-        session_token,
+        sessions: Mutex::new(HashSet::new()),
         port,
         jobs: Mutex::new(jobs),
         workers: Mutex::new(HashMap::new()),
@@ -1873,7 +1961,7 @@ mod tests {
             repo_dir: data_dir.clone(),
             scripts_dir: data_dir.join("scripts"),
             token: token.into(),
-            session_token: derive_session_token(token),
+            sessions: Mutex::new(HashSet::new()),
             port: 8080,
             jobs: Mutex::new(Vec::new()),
             workers: Mutex::new(HashMap::new()),
@@ -1938,7 +2026,8 @@ mod tests {
         assert!(r_trav.starts_with("HTTP/1.1 400"), "{r_trav}");
         assert!(!tmp.join("scripts/build-linux.sh").exists());
 
-        // 6. Login sets HttpOnly SameSite=Strict session cookie that authenticates /api/state
+        // 6. Login sets HttpOnly SameSite=Strict session cookie that authenticates /api/state,
+        //    cannot fetch /setup/install-mac.sh (token endpoint), and is revoked server-side on logout!
         let login_body = format!("{{\"token\":\"{secret}\"}}");
         let r_login = raw_http(
             addr,
@@ -1950,6 +2039,26 @@ mod tests {
         let cookie_val = cookie_line.split(':').nth(1).unwrap().trim().split(';').next().unwrap();
         let r_cookie = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
         assert!(r_cookie.starts_with("HTTP/1.1 200"), "{r_cookie}");
+
+        // Session cookie MUST NOT unlock /setup/install-mac.sh (which embeds raw Bearer token)
+        let r_install_cookie = raw_http(addr, &format!("GET /setup/install-mac.sh HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_install_cookie.starts_with("HTTP/1.1 401"), "{r_install_cookie}");
+
+        // Web preview runs inside an opaque sandbox CSP (no allow-same-origin) & Origin: null is blocked on /api/*
+        std::fs::write(tmp.join("web-preview/index.html"), "<html>ok</html>").unwrap();
+        let r_prev = raw_http(addr, &format!("GET /web-preview/index.html HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev.starts_with("HTTP/1.1 200"), "{r_prev}");
+        let r_prev_lower = r_prev.to_ascii_lowercase();
+        assert!(r_prev_lower.contains("content-security-policy: sandbox allow-scripts"), "{r_prev}");
+        assert!(!r_prev_lower.contains("allow-same-origin"), "{r_prev}");
+        let r_null_origin = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_null_origin.starts_with("HTTP/1.1 403"), "{r_null_origin}");
+
+        // Logout revokes the session server-side so replaying the old cookie returns 401
+        let r_logout = raw_http(addr, &format!("POST /api/auth/logout HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_logout.starts_with("HTTP/1.1 200"), "{r_logout}");
+        let r_replay = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_replay.starts_with("HTTP/1.1 401"), "{r_replay}");
 
         // 7. Disconnected worker sweeper fails orphaned Running jobs
         {

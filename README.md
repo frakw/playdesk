@@ -27,12 +27,12 @@ Playdesk separates **native OS UI automation** (`playdesk`), **in-app instrument
 
 | Platform | UI Tree & Semantic Actions | Synthetic Input (`click`/`type`/`key`) | Screenshot (`shot`) | Metrics / `playdesk-probe` | `playdesk-hub` Build & Verify |
 | --- | --- | --- | --- | --- | --- |
-| **Windows** | Yes (UI Automation: `invoke`, `toggle`, `select`, `set_value`) | Yes (`SendInput`) | Yes (PrintWindow / GDI) | Yes (PDH/DXGI + Probe) | Yes (remote Windows worker `.exe`) |
-| **Linux** | Yes (AT-SPI: `invoke`, `toggle`, `select`, `set_value`, CI E2E verified) | Planned (XTest / Wayland portal) | Planned (or via Xvfb / Probe) | Yes (`/proc` + Probe) | Yes (local runner + Docker Xvfb lab) |
-| **macOS** | Yes (Accessibility JXA: `AXPress`, `AXValue` `set_value`) | Yes (CGEvent / System Events) | Yes (`screencapture -l <win>` / `-R`) | Yes (`ps` + Probe) | Yes (remote macOS worker `.app`/`.dmg`) |
-| **Android** | Yes (`uiautomator` XML + persisted CLI node cache) | Yes (`adb input tap` / shell-quoted `text` / `keyevent`) | Yes (`adb exec-out screencap -p`) | Yes (`dumpsys meminfo` + Probe) | Yes (local APK + KVM emulator) |
-| **iOS** | Via `playdesk-probe` (in-app) | Via `playdesk-probe` actions | Simulator screenshot via Hub worker | Via `playdesk-probe` | Yes (macOS worker: Simulator + `.ipa`) |
-| **Web (WASM)** | Use Playwright for DOM; `playdesk-probe` for canvas | Use Playwright | Preview hosted by Hub | Via `playdesk-probe` | Yes (WASM bundle + `/web-preview/`) |
+| **Windows** | Yes (UI Automation: `invoke`, `toggle`, `select`, `set_value`) | Yes (`SendInput`) | Yes (PrintWindow / GDI) | Yes (PDH/DXGI + local Probe IPC & HubLogSink) | Yes (remote Windows worker `.exe`) |
+| **Linux** | Yes (AT-SPI: `invoke`, `toggle`, `select`, `set_value`, CI E2E verified) | Yes on X11 (`xdotool`; Wayland planned) | Yes on X11 (`import`/`scrot`; Wayland planned) | Yes (`/proc` + local Probe IPC & HubLogSink) | Yes (local runner + Docker Xvfb lab) |
+| **macOS** | Yes (Accessibility JXA: `AXPress`, `AXValue` `set_value`) | Yes (CGEvent / System Events) | Yes (`screencapture -l <CGWindowID>` / `-R`) | Yes (`ps` + local Probe IPC & HubLogSink) | Yes (remote macOS worker `.app`/`.dmg`) |
+| **Android** | Yes (`uiautomator` XML + persisted CLI node cache) | Yes (`adb input tap` / shell-quoted `text` / `keyevent`) | Yes (`adb exec-out screencap -p`) | `dumpsys meminfo` + `HubLogSink` device log shipping | Yes (local APK + KVM emulator) |
+| **iOS** | Not via OS driver (use Simulator / Hub) | Not via OS driver | Simulator screenshot via macOS Hub worker | `HubLogSink` real-device log & panic shipping | Yes (macOS worker: Simulator + `.ipa`) |
+| **Web (WASM)** | Use Playwright for DOM | Use Playwright | Sandboxed preview hosted by Hub | Console / Hub build telemetry | Yes (WASM bundle + sandboxed `/web-preview/`) |
 
 ---
 
@@ -74,10 +74,10 @@ Playdesk Win UIA (headless)     ████████████████
   AI Agent / CLI ──▶ playdesk (CLI / MCP stdio server)
                        ├─ --ssh <host>  ──▶ playdesk bridge ──local pipe──▶ playdesk host
                        │                                                     ├─ Windows (UI Automation + SendInput + DXGI/PDH)
-                       │                                                     ├─ Linux   (AT-SPI + /proc; synthetic input/shot planned)
+                       │                                                     ├─ Linux   (AT-SPI + X11 xdotool/import + /proc; Wayland planned)
                        │                                                     └─ macOS   (Accessibility AXPress/AXValue + screencapture)
                        ├─ --adb         ──▶ Native Android driver (uiautomator + shell-quoted adb input + screencap)
-                       └─ metrics / app ──▶ playdesk-probe (in-app FPS, p95 frame time, custom UI tree, named actions)
+                       └─ metrics / app ──▶ playdesk-probe (desktop local IPC: FPS, p95, UI tree, actions; mobile/desktop HubLogSink)
 
   playdesk-hub (Web Control Plane · SSE Dashboard · Side-by-Side Comparison Matrix)
                        ├─ Local Linux / Docker / Android KVM runners

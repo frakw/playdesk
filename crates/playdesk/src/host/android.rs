@@ -245,11 +245,8 @@ impl Platform for Android {
                 Ok(json!({ "ok": format!("launched {cmd}") }))
             }
             "kill" => {
-                let target = p
-                    .get("pid")
-                    .map(|v| v.to_string())
-                    .context("missing pid")?;
-                let _ = self.adb_text(&["shell", "kill", &target]);
+                let pid = p.get("pid").and_then(Value::as_u64).context("missing numeric pid")?;
+                let _ = self.adb_text(&["shell", "kill", &pid.to_string()]);
                 Ok(json!({ "ok": true }))
             }
             "proc" => {
@@ -334,12 +331,24 @@ pub fn escape_android_input_text(text: &str) -> Result<String> {
     Ok(format!("'{quoted}'"))
 }
 
-fn attr<'a>(tag: &'a str, key: &str) -> &'a str {
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn attr(tag: &str, key: &str) -> String {
     let pat = format!("{key}=\"");
-    let Some(start) = tag.find(&pat) else { return "" };
+    let Some(start) = tag.find(&pat) else { return String::new() };
     let rest = &tag[start + pat.len()..];
-    let Some(end) = rest.find('"') else { return "" };
-    &rest[..end]
+    let Some(end) = rest.find('"') else { return String::new() };
+    unescape_xml(&rest[..end])
 }
 
 fn parse_bounds(s: &str) -> Option<[i32; 4]> {
@@ -374,18 +383,20 @@ pub fn parse_uiautomator_xml(xml: &str, include_all: bool) -> Vec<Node> {
             continue;
         }
         let self_closing = tag.ends_with('/');
-        let cls = attr(tag, "class").rsplit('.').next().unwrap_or("view").to_lowercase();
+        let cls_raw = attr(tag, "class");
+        let cls = cls_raw.rsplit('.').next().unwrap_or("view").to_lowercase();
         let text = attr(tag, "text");
         let desc = attr(tag, "content-desc");
-        let res_id = attr(tag, "resource-id").rsplit('/').next().unwrap_or("");
+        let res_raw = attr(tag, "resource-id");
+        let res_id = res_raw.rsplit('/').next().unwrap_or("");
         let clickable = attr(tag, "clickable") == "true";
         let enabled = attr(tag, "enabled") != "false";
         let focused = attr(tag, "focused") == "true";
         let checked = attr(tag, "checked") == "true";
         let scrollable = attr(tag, "scrollable") == "true";
-        let rect = parse_bounds(attr(tag, "bounds")).unwrap_or([0, 0, 0, 0]);
+        let rect = parse_bounds(&attr(tag, "bounds")).unwrap_or([0, 0, 0, 0]);
 
-        let name = if !text.is_empty() { text } else { desc };
+        let name = if !text.is_empty() { text.as_str() } else { desc.as_str() };
         let keep = include_all || !name.is_empty() || clickable || scrollable || !res_id.is_empty();
         if keep && (include_all || (rect[2] > 0 && rect[3] > 0)) {
             let mut states = Vec::new();
@@ -493,5 +504,21 @@ mod tests {
         let drv = Android::new(Some(serial));
         assert_eq!(drv.node_center(1).unwrap(), (250, 250));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kill_rejects_non_numeric_pid_string_injection() {
+        let mut drv = Android::new(Some("nonexistent-test-serial".into()));
+        let err = drv.handle("kill", &json!({ "pid": "123; id" })).unwrap_err();
+        assert!(err.to_string().contains("numeric pid"), "{err}");
+    }
+
+    #[test]
+    fn uiautomator_xml_decodes_entities() {
+        let xml = r#"<hierarchy><node class="android.widget.TextView" text="Tom &amp; Jerry &lt;3&gt;" content-desc="&quot;Show&quot;" bounds="[0,0][200,50]" /></hierarchy>"#;
+        let nodes = parse_uiautomator_xml(xml, false);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "Tom & Jerry <3>");
+        assert_eq!(nodes[0].value.as_deref(), Some("\"Show\""));
     }
 }

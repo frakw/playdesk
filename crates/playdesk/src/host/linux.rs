@@ -1,8 +1,8 @@
 //! Linux host: AT-SPI (the accessibility bus GTK, Qt, Electron/Chromium, Firefox and GPUI/AccessKit
-//! publish to) for the tree and semantic actions; /proc for process numbers.
+//! publish to) for the tree and semantic actions; X11 (`xdotool`, `import`/`scrot`) for synthetic
+//! input and screenshots; `/proc` for process numbers.
 //!
-//! Synthetic input and captures (XTest / Wayland portals) are not implemented yet; accessibility
-//! actions cover buttons, menus, links and text fields.
+//! Wayland-native synthetic input / portal screenshots are not implemented yet.
 
 use super::Platform;
 use crate::proto::Node;

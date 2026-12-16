@@ -450,6 +450,12 @@ async function submitLogin(ev) {
 async function logoutHub() {
   await fetch('/api/auth/logout', { method: 'POST' });
   SESSION_TOKEN = '';
+  const pairInput = document.getElementById('pair-token-input');
+  if (pairInput) pairInput.value = '';
+  for (const id of ['mac-cmd-fg', 'mac-cmd-bg', 'win-cmd']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '';
+  }
   STATE = null;
   showAuthModal('');
 }
