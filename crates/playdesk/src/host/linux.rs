@@ -163,8 +163,11 @@ impl Lin {
         let max_depth = params.get("depth").and_then(Value::as_u64).unwrap_or(14) as u16;
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
-        self.cache.clear();
-        self.rects.clear();
+        let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+        if !no_cache {
+            self.cache.clear();
+            self.rects.clear();
+        }
         let mut nodes = Vec::new();
         let mut stack = vec![(win, 0u16)];
         let mut truncated = false;
@@ -178,7 +181,9 @@ impl Lin {
             if !all && depth > 0 && !showing {
                 continue;
             }
-            self.rects.insert(id, node.rect);
+            if !no_cache {
+                self.rects.insert(id, node.rect);
+            }
             nodes.push(node);
             if depth < max_depth
                 && let Ok(p) = self.proxy(&r).await {
@@ -186,7 +191,9 @@ impl Lin {
                         stack.push((k, depth + 1));
                     }
                 }
-            self.cache.insert(id, r);
+            if !no_cache {
+                self.cache.insert(id, r);
+            }
         }
         Ok(json!({ "nodes": nodes, "truncated": truncated }))
     }

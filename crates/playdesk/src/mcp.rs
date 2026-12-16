@@ -67,22 +67,24 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 
 fn tools() -> Vec<Value> {
     let id = json!({ "type": "integer", "description": "element id from the last tree call" });
+    let tree_gen = json!({ "type": "integer", "description": "optional tree_gen from the last tree call to guard against stale IDs" });
     let win = json!({ "type": "string", "description": "part of the window title" });
     let app = json!({ "type": "string", "description": "app name passed to playdesk_probe::Probe::start(app)" });
     vec![
         tool("windows", "List top-level windows (title, pid, size).", json!({}), &[]),
-        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Ids stay valid until the next tree call.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[]),
+        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Includes tree_gen so stale IDs from concurrent clients are rejected.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[]),
         tool("wait", "Wait until an element whose name or value contains text appears in the window.", json!({ "text": { "type": "string" }, "window": win, "pid": { "type": "integer" }, "timeout_ms": { "type": "integer" } }), &["text"]),
-        tool("invoke", "Activate an element (button, link, menu item) through accessibility. Works without a visible desktop.", json!({ "id": id }), &["id"]),
-        tool("set_value", "Set the text of an edit field through accessibility.", json!({ "id": id, "value": { "type": "string" } }), &["id", "value"]),
-        tool("toggle", "Toggle a checkbox or switch.", json!({ "id": id }), &["id"]),
-        tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" } }), &["id"]),
-        tool("select", "Select a list or tab item.", json!({ "id": id }), &["id"]),
-        tool("focus", "Move keyboard focus to an element.", json!({ "id": id }), &["id"]),
-        tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[]),
-        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id }), &["text"]),
+        tool("invoke", "Activate an element (button, link, menu item) through accessibility. Works without a visible desktop.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
+        tool("set_value", "Set the text of an edit field through accessibility.", json!({ "id": id, "value": { "type": "string" }, "tree_gen": tree_gen }), &["id", "value"]),
+        tool("toggle", "Toggle a checkbox or switch.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
+        tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" }, "tree_gen": tree_gen }), &["id"]),
+        tool("select", "Select a list or tab item.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
+        tool("focus", "Move keyboard focus to an element.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
+        tool("scroll_into_view", "Scroll an element into view through accessibility.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
+        tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "tree_gen": tree_gen, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[]),
+        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id, "tree_gen": tree_gen }), &["text"]),
         tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" } }), &["keys"]),
-        tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id }), &[]),
+        tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id, "tree_gen": tree_gen }), &[]),
         tool("launch", "Start a program in the desktop session (or Android package with --adb).", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"]),
         tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"]),
         tool("proc", "CPU %, memory and GPU use of a process and all its children.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"]),
@@ -102,6 +104,9 @@ fn text_result(method: &str, v: &Value) -> String {
             if v["truncated"].as_bool() == Some(true) {
                 s.push_str("… (truncated; pass max or depth)\n");
             }
+            if let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64) {
+                s.push_str(&format!("# tree_gen={tgen}\n"));
+            }
             s
         }
         _ => serde_json::to_string(v).unwrap_or_default(),
@@ -110,6 +115,7 @@ fn text_result(method: &str, v: &Value) -> String {
 
 pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>) -> Result<()> {
     let mut up: Option<Upstream> = None;
+    let mut last_tree_gen: Option<u64> = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -139,12 +145,28 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                 if name == "shot" {
                     args["inline"] = json!(true);
                 }
+                let uses_id = matches!(
+                    name.as_str(),
+                    "invoke" | "set_value" | "toggle" | "expand" | "select" | "focus" | "scroll_into_view"
+                ) || (matches!(name.as_str(), "click" | "type" | "shot") && args.get("id").is_some());
+                if uses_id
+                    && let Some(tgen) = last_tree_gen
+                    && let Some(obj) = args.as_object_mut()
+                {
+                    obj.entry("tree_gen".to_string()).or_insert(json!(tgen));
+                }
                 let r = (|| -> Result<Value> {
                     if up.is_none() {
                         up = Some(Upstream::open(ssh.as_deref(), &remote_bin, adb.clone())?);
                     }
                     up.as_mut().unwrap().call(&host_method, args)
                 })();
+                if let Ok(ref v) = r
+                    && matches!(name.as_str(), "tree" | "windows")
+                    && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
+                {
+                    last_tree_gen = Some(tgen);
+                }
                 Ok(match r {
                     Ok(v) if name == "shot" && v["png_base64"].is_string() => json!({ "content": [
                         { "type": "image", "data": v["png_base64"], "mimeType": "image/png" },

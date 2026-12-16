@@ -32,7 +32,6 @@ use tokio::{
     process::Command,
     sync::{Mutex, Notify, broadcast},
 };
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use tower_http::services::ServeDir;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -46,8 +45,13 @@ const MAX_JOBS_IN_MEMORY: usize = 200;
 const WORKER_OFFLINE_SECS: u64 = 20;
 const WORKER_STALE_JOB_SECS: u64 = 60;
 const SESSION_COOKIE_NAME: &str = "playdesk_session";
+const PREVIEW_COOKIE_NAME: &str = "playdesk_preview_session";
 const MAX_ACTIVE_SESSIONS: usize = 32;
-const WEB_PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; default-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'none'";
+const PREVIEW_TICKET_TTL_SECS: u64 = 60;
+/// CSP for the dedicated Web Preview origin (`preview_bind`, separate port from Hub).
+/// Because it runs on an isolated origin, `'self'` allows JS/CSS/WASM `fetch()` on the preview
+/// server itself while blocking any cross-origin requests to the Hub control plane.
+const WEB_PREVIEW_CSP: &str = "default-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src 'self' blob: data:; img-src 'self' blob: data:; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TargetSpec {
@@ -63,6 +67,7 @@ struct TargetSpec {
 struct HubSection {
     project_name: Option<String>,
     bind: Option<String>,
+    preview_bind: Option<String>,
     repo_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     scripts_dir: Option<PathBuf>,
@@ -322,13 +327,17 @@ struct HubState {
     scripts_dir: PathBuf,
     token: String,
     sessions: Mutex<HashSet<String>>,
+    preview_tickets: Mutex<HashMap<String, Instant>>,
+    preview_sessions: Mutex<HashSet<String>>,
     port: u16,
+    preview_port: u16,
     jobs: Mutex<Vec<Job>>,
     workers: Mutex<HashMap<String, WorkerRecord>>,
     client_logs: Mutex<VecDeque<ClientLogEntry>>,
     local: Mutex<LocalTelemetry>,
     cancelled: Mutex<HashMap<String, bool>>,
     tx: broadcast::Sender<SseEvent>,
+    session_revoked_tx: broadcast::Sender<String>,
     worker_notify: Notify,
     local_notify: Notify,
 }
@@ -451,12 +460,13 @@ fn new_session_id() -> String {
     hex::encode(raw)
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+fn extract_cookie_named(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    let prefix = format!("{cookie_name}=");
     for hv in headers.get_all(header::COOKIE) {
         let Ok(raw) = hv.to_str() else { continue };
         for pair in raw.split(';') {
             let pair = pair.trim();
-            if let Some(val) = pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+            if let Some(val) = pair.strip_prefix(&prefix) {
                 let v = val.trim();
                 if !v.is_empty() {
                     return Some(v.to_string());
@@ -465,6 +475,10 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    extract_cookie_named(headers, SESSION_COOKIE_NAME)
 }
 
 fn is_safe_id(id: &str) -> bool {
@@ -729,6 +743,7 @@ async fn api_auth_logout(State(state): State<Arc<HubState>>, headers: HeaderMap)
     }
     if let Some(sid) = extract_session_cookie(&headers) {
         state.sessions.lock().await.remove(&sid);
+        let _ = state.session_revoked_tx.send(sid);
     }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
@@ -736,6 +751,31 @@ async fn api_auth_logout(State(state): State<Arc<HubState>>, headers: HeaderMap)
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
     resp
+}
+
+async fn api_create_preview_session(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state).await {
+        return unauthorized();
+    }
+    let ticket = new_session_id();
+    let now = Instant::now();
+    {
+        let mut tickets = state.preview_tickets.lock().await;
+        tickets.retain(|_, created| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
+        if tickets.len() >= MAX_ACTIVE_SESSIONS {
+            tickets.clear();
+        }
+        tickets.insert(ticket.clone(), now);
+    }
+    Json(serde_json::json!({
+        "ticket": ticket,
+        "preview_port": state.preview_port,
+        "expires_in_secs": PREVIEW_TICKET_TTL_SECS,
+    }))
+    .into_response()
 }
 
 async fn api_state(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
@@ -828,6 +868,7 @@ async fn api_state(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Re
         "client_logs": recent_client_logs,
         "setup": {
             "port": state.port,
+            "preview_port": state.preview_port,
             "preferred_url": format!("http://{preferred_ip}:{}", state.port),
             "all_urls": local.ips.iter().map(|ip| format!("http://{ip}:{}", state.port)).collect::<Vec<_>>(),
         }
@@ -842,11 +883,42 @@ async fn api_events(State(state): State<Arc<HubState>>, headers: HeaderMap) -> R
     if !check_auth(&headers, &state).await {
         return unauthorized();
     }
-    let rx = state.tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(ev) => serde_json::to_string(&ev).ok().map(|data| Ok::<Event, Infallible>(Event::default().data(data))),
-        Err(_) => None,
+    let session_sid = if check_token(&headers, &state.token) {
+        None
+    } else {
+        extract_session_cookie(&headers)
+    };
+    let mut ev_rx = state.tx.subscribe();
+    let mut rev_rx = state.session_revoked_tx.subscribe();
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                ev = ev_rx.recv() => {
+                    match ev {
+                        Ok(e) => {
+                            if let Ok(data) = serde_json::to_string(&e)
+                                && out_tx.send(Ok(Event::default().data(data))).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                rev = rev_rx.recv(), if session_sid.is_some() => {
+                    if let Ok(revoked) = rev
+                        && session_sid.as_deref().is_some_and(|s| ct_eq(s, &revoked))
+                    {
+                        break;
+                    }
+                }
+                _ = out_tx.closed() => break,
+            }
+        }
     });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(out_rx);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response()
 }
 
@@ -1563,13 +1635,57 @@ async fn api_screenshot_view(State(state): State<Arc<HubState>>, headers: Header
     serve_data_file(state.data_dir.join("screenshots"), name, "image/png").await
 }
 
-async fn web_preview_sandbox_middleware(State(state): State<Arc<HubState>>, req: Request, next: Next) -> Response {
-    if !check_auth(req.headers(), &state).await {
-        return unauthorized();
+#[derive(Deserialize)]
+struct PreviewAuthQuery {
+    pt: String,
+}
+
+async fn preview_redeem_ticket(State(state): State<Arc<HubState>>, Query(q): Query<PreviewAuthQuery>) -> Response {
+    let valid = {
+        let mut tickets = state.preview_tickets.lock().await;
+        tickets.retain(|_, created| created.elapsed() < Duration::from_secs(PREVIEW_TICKET_TTL_SECS));
+        let matched_key = tickets.keys().find(|k| ct_eq(k, q.pt.trim())).cloned();
+        if let Some(k) = matched_key {
+            tickets.remove(&k);
+            true
+        } else {
+            false
+        }
+    };
+    if !valid {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired preview ticket").into_response();
+    }
+    let psid = new_session_id();
+    {
+        let mut ps = state.preview_sessions.lock().await;
+        if ps.len() >= MAX_ACTIVE_SESSIONS {
+            ps.clear();
+        }
+        ps.insert(psid.clone());
+    }
+    let cookie = format!("{PREVIEW_COOKIE_NAME}={psid}; HttpOnly; SameSite=Strict; Path=/");
+    let mut resp = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn preview_auth_middleware(State(state): State<Arc<HubState>>, req: Request, next: Next) -> Response {
+    if req.uri().path() == "/_auth" {
+        return next.run(req).await;
+    }
+    let ok = match extract_cookie_named(req.headers(), PREVIEW_COOKIE_NAME) {
+        Some(cand) => {
+            let ps = state.preview_sessions.lock().await;
+            ps.iter().any(|active| ct_eq(active, &cand))
+        }
+        None => false,
+    };
+    if !ok {
+        return (StatusCode::UNAUTHORIZED, "preview authentication required; open Web Preview from the Hub dashboard").into_response();
     }
     let mut resp = next.run(req).await;
-    // Isolate previewed Web/WASM apps in an opaque (`null`) origin via CSP `sandbox` (no `allow-same-origin`)
-    // so untrusted/previewed JS cannot reuse the Hub session cookie or read `/api/*` or `/setup/*`.
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(WEB_PREVIEW_CSP),
@@ -1765,15 +1881,11 @@ async fn sweep_stale_workers_and_jobs(state: &Arc<HubState>) {
 }
 
 fn build_router(state: Arc<HubState>) -> Router {
-    let web_preview_dir = state.data_dir.join("web-preview");
-    let protected_web_preview = Router::new()
-        .nest_service("/web-preview", ServeDir::new(web_preview_dir))
-        .route_layer(middleware::from_fn_with_state(state.clone(), web_preview_sandbox_middleware));
-
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/preview/session", post(api_create_preview_session))
         .route("/api/state", get(api_state))
         .route("/api/events", get(api_events))
         .route("/api/jobs", post(api_create_job))
@@ -1793,9 +1905,26 @@ fn build_router(state: Arc<HubState>) -> Router {
         .route("/setup/mac-worker.py", get(setup_mac_worker_py))
         .route("/setup/install-mac.sh", get(setup_install_mac_sh))
         .route("/setup/win-worker.ps1", get(setup_win_worker_ps1))
-        .merge(protected_web_preview)
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state)
+}
+
+fn build_preview_router(state: Arc<HubState>) -> Router {
+    let web_preview_dir = state.data_dir.join("web-preview");
+    Router::new()
+        .route("/_auth", get(preview_redeem_ticket))
+        .fallback_service(ServeDir::new(web_preview_dir))
+        .layer(middleware::from_fn_with_state(state.clone(), preview_auth_middleware))
+        .with_state(state)
+}
+
+fn default_preview_bind(bind: &str) -> String {
+    if let Some((host, port_s)) = bind.rsplit_once(':')
+        && let Ok(p) = port_s.parse::<u16>()
+    {
+        return format!("{host}:{}", p.saturating_add(1));
+    }
+    "127.0.0.1:8081".into()
 }
 
 #[tokio::main]
@@ -1810,6 +1939,11 @@ async fn main() {
         .or(cfg.hub.bind)
         .unwrap_or_else(|| "127.0.0.1:8080".into());
     let port: u16 = bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let preview_bind = std::env::var("PLAYDESK_HUB_PREVIEW_BIND")
+        .ok()
+        .or(cfg.hub.preview_bind)
+        .unwrap_or_else(|| default_preview_bind(&bind));
+    let preview_port: u16 = preview_bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(port.saturating_add(1));
     let data_dir = std::env::var("PLAYDESK_HUB_DATA")
         .ok()
         .map(PathBuf::from)
@@ -1836,6 +1970,7 @@ async fn main() {
     let jobs = load_jobs(&data_dir);
     let initial_local = collect_local_telemetry(&repo_dir, &data_dir).await;
     let (tx, _) = broadcast::channel(512);
+    let (session_revoked_tx, _) = broadcast::channel(64);
 
     let state = Arc::new(HubState {
         project_name,
@@ -1845,13 +1980,17 @@ async fn main() {
         scripts_dir,
         token,
         sessions: Mutex::new(HashSet::new()),
+        preview_tickets: Mutex::new(HashMap::new()),
+        preview_sessions: Mutex::new(HashSet::new()),
         port,
+        preview_port,
         jobs: Mutex::new(jobs),
         workers: Mutex::new(HashMap::new()),
         client_logs: Mutex::new(VecDeque::with_capacity(2000)),
         local: Mutex::new(initial_local),
         cancelled: Mutex::new(HashMap::new()),
         tx,
+        session_revoked_tx,
         worker_notify: Notify::new(),
         local_notify: Notify::new(),
     });
@@ -1873,6 +2012,19 @@ async fn main() {
         tokio::spawn(async move {
             local_runner_loop(st).await;
         });
+    }
+
+    let preview_app = build_preview_router(state.clone());
+    match tokio::net::TcpListener::bind(&preview_bind).await {
+        Ok(preview_listener) => {
+            println!("playdesk-hub web preview listening on http://{preview_bind} (isolated origin)");
+            tokio::spawn(async move {
+                let _ = axum::serve(preview_listener, preview_app).await;
+            });
+        }
+        Err(e) => {
+            eprintln!("warning: could not bind isolated preview server on {preview_bind}: {e}");
+        }
     }
 
     let app = build_router(state);
@@ -1954,6 +2106,7 @@ mod tests {
             let _ = std::fs::create_dir_all(data_dir.join(d));
         }
         let (tx, _) = broadcast::channel(64);
+        let (session_revoked_tx, _) = broadcast::channel(16);
         Arc::new(HubState {
             project_name: "test-app".into(),
             targets: default_targets(),
@@ -1962,13 +2115,17 @@ mod tests {
             scripts_dir: data_dir.join("scripts"),
             token: token.into(),
             sessions: Mutex::new(HashSet::new()),
+            preview_tickets: Mutex::new(HashMap::new()),
+            preview_sessions: Mutex::new(HashSet::new()),
             port: 8080,
+            preview_port: 8081,
             jobs: Mutex::new(Vec::new()),
             workers: Mutex::new(HashMap::new()),
             client_logs: Mutex::new(VecDeque::new()),
             local: Mutex::new(LocalTelemetry::default()),
             cancelled: Mutex::new(HashMap::new()),
             tx,
+            session_revoked_tx,
             worker_notify: Notify::new(),
             local_notify: Notify::new(),
         })
@@ -2044,19 +2201,76 @@ mod tests {
         let r_install_cookie = raw_http(addr, &format!("GET /setup/install-mac.sh HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
         assert!(r_install_cookie.starts_with("HTTP/1.1 401"), "{r_install_cookie}");
 
-        // Web preview runs inside an opaque sandbox CSP (no allow-same-origin) & Origin: null is blocked on /api/*
-        std::fs::write(tmp.join("web-preview/index.html"), "<html>ok</html>").unwrap();
-        let r_prev = raw_http(addr, &format!("GET /web-preview/index.html HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
-        assert!(r_prev.starts_with("HTTP/1.1 200"), "{r_prev}");
-        let r_prev_lower = r_prev.to_ascii_lowercase();
-        assert!(r_prev_lower.contains("content-security-policy: sandbox allow-scripts"), "{r_prev}");
-        assert!(!r_prev_lower.contains("allow-same-origin"), "{r_prev}");
-        let r_null_origin = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
-        assert!(r_null_origin.starts_with("HTTP/1.1 403"), "{r_null_origin}");
+        // Isolated Web Preview server on separate port: serves HTML + JS + WASM cleanly with `'self'`,
+        // while rejecting unauth access, Hub cookies, and cross-origin calls back to Hub!
+        let prev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prev_addr = prev_listener.local_addr().unwrap();
+        let prev_app = build_preview_router(state.clone());
+        let prev_server = tokio::spawn(async move {
+            let _ = axum::serve(prev_listener, prev_app).await;
+        });
+        std::fs::write(tmp.join("web-preview/index.html"), "<html><script src=\"app.js\"></script></html>").unwrap();
+        std::fs::write(tmp.join("web-preview/app.js"), "fetch('./app.wasm')").unwrap();
+        std::fs::write(tmp.join("web-preview/app.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
 
-        // Logout revokes the session server-side so replaying the old cookie returns 401
+        // Unauth preview -> 401; Hub cookie on preview -> 401
+        let r_prev_unauth = raw_http(prev_addr, &format!("GET /index.html HTTP/1.1\r\nHost: {prev_addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev_unauth.starts_with("HTTP/1.1 401"), "{r_prev_unauth}");
+        let r_prev_hub_ck = raw_http(prev_addr, &format!("GET /index.html HTTP/1.1\r\nHost: {prev_addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev_hub_ck.starts_with("HTTP/1.1 401"), "{r_prev_hub_ck}");
+
+        // Mint one-time preview ticket on Hub -> redeem on Preview -> loads HTML, JS, AND WASM!
+        let r_ticket = raw_http(addr, &format!("POST /api/preview/session HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_ticket.starts_with("HTTP/1.1 200"), "{r_ticket}");
+        let ticket_json: serde_json::Value = serde_json::from_str(r_ticket.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let ticket = ticket_json["ticket"].as_str().unwrap();
+
+        let r_redeem = raw_http(prev_addr, &format!("GET /_auth?pt={ticket} HTTP/1.1\r\nHost: {prev_addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_redeem.starts_with("HTTP/1.1 302"), "{r_redeem}");
+        let prev_cookie = r_redeem.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap().split(':').nth(1).unwrap().trim().split(';').next().unwrap();
+        // Ticket is single-use
+        let r_redeem_again = raw_http(prev_addr, &format!("GET /_auth?pt={ticket} HTTP/1.1\r\nHost: {prev_addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_redeem_again.starts_with("HTTP/1.1 401"), "{r_redeem_again}");
+
+        for path in ["/index.html", "/app.js", "/app.wasm"] {
+            let rp = raw_http(prev_addr, &format!("GET {path} HTTP/1.1\r\nHost: {prev_addr}\r\nCookie: {prev_cookie}\r\nConnection: close\r\n\r\n")).await;
+            assert!(rp.starts_with("HTTP/1.1 200"), "{path}: {rp}");
+            let rpl = rp.to_ascii_lowercase();
+            assert!(rpl.contains("connect-src 'self'"), "{path}: {rp}");
+            assert!(!rpl.contains("connect-src 'none'"), "{path}: {rp}");
+        }
+        // Preview cookie MUST NOT work on Hub; Preview Origin MUST be rejected by Hub
+        let r_prev_on_hub = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {prev_cookie}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev_on_hub.starts_with("HTTP/1.1 401"), "{r_prev_on_hub}");
+        let r_prev_origin = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{prev_addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_prev_origin.starts_with("HTTP/1.1 403"), "{r_prev_origin}");
+        prev_server.abort();
+
+        // Active SSE stream closes immediately upon logout!
+        let mut sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        {
+            use tokio::io::AsyncWriteExt;
+            sse_stream
+                .write_all(format!("GET /api/events HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        // Wait briefly for SSE subscription, emit one event, then logout and assert stream closes EOF
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state.emit(SseEvent::StateUpdated);
         let r_logout = raw_http(addr, &format!("POST /api/auth/logout HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
         assert!(r_logout.starts_with("HTTP/1.1 200"), "{r_logout}");
+        let sse_closed = tokio::time::timeout(Duration::from_secs(2), async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let _ = sse_stream.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+        .await
+        .expect("SSE stream must close immediately after logout");
+        assert!(sse_closed.starts_with("HTTP/1.1 200"), "{sse_closed}");
+
+        // Replaying the old cookie after logout returns 401
         let r_replay = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
         assert!(r_replay.starts_with("HTTP/1.1 401"), "{r_replay}");
 

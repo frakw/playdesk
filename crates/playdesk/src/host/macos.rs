@@ -18,6 +18,7 @@ pub struct Mac {
     node_paths: HashMap<u32, Vec<usize>>,
     tree_pid: Option<u32>,
     tree_window_index: Option<usize>,
+    tree_window_title: Option<String>,
 }
 
 impl Mac {
@@ -27,6 +28,7 @@ impl Mac {
             node_paths: HashMap::new(),
             tree_pid: None,
             tree_window_index: None,
+            tree_window_title: None,
         })
     }
 
@@ -69,7 +71,7 @@ JSON.stringify(out);
         Ok(nodes)
     }
 
-    fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize) -> Result<(Vec<Node>, bool)> {
+    fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize, no_cache: bool) -> Result<(Vec<Node>, bool)> {
         let win_filter = serde_json::to_string(&window.unwrap_or(""))?;
         let pid_filter = pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
         let script = format!(
@@ -82,6 +84,7 @@ const maxNodes = {max_nodes};
 let targetWin = null;
 let targetPid = null;
 let targetWinIdx = null;
+let targetWinTitle = "";
 for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
   let ppid = 0; try {{ ppid = p.unixId(); }} catch (e) {{}}
   if (wantPid !== null && ppid !== wantPid) continue;
@@ -90,12 +93,12 @@ for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
     const w = wins[wi];
     let title = ""; try {{ title = String(w.name() || ""); }} catch (e) {{}}
     if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
-      targetWin = w; targetPid = ppid; targetWinIdx = wi; break;
+      targetWin = w; targetPid = ppid; targetWinIdx = wi; targetWinTitle = title; break;
     }}
   }}
   if (targetWin) break;
 }}
-if (!targetWin) {{ JSON.stringify({{ nodes: [], paths: {{}}, pid: null, win_idx: null, truncated: false }}); }}
+if (!targetWin) {{ JSON.stringify({{ nodes: [], paths: {{}}, pid: null, win_idx: null, win_title: null, truncated: false }}); }}
 else {{
   const out = [];
   const paths = {{}};
@@ -125,7 +128,7 @@ else {{
     }}
   }}
   walk(targetWin, 0, []);
-  JSON.stringify({{ nodes: out, paths, pid: targetPid, win_idx: targetWinIdx, truncated }});
+  JSON.stringify({{ nodes: out, paths, pid: targetPid, win_idx: targetWinIdx, win_title: targetWinTitle, truncated }});
 }}
 "#
         );
@@ -133,17 +136,20 @@ else {{
         let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "truncated": false }));
         let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
         let truncated = v["truncated"].as_bool().unwrap_or(false);
-        self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
-        self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
-        self.nodes.clear();
-        self.node_paths.clear();
-        for n in &nodes {
-            self.nodes.insert(n.id, n.clone());
-        }
-        if let Some(obj) = v["paths"].as_object() {
-            for (k, arr) in obj {
-                if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
-                    self.node_paths.insert(id, path);
+        if !no_cache {
+            self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
+            self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
+            self.tree_window_title = v["win_title"].as_str().map(String::from);
+            self.nodes.clear();
+            self.node_paths.clear();
+            for n in &nodes {
+                self.nodes.insert(n.id, n.clone());
+            }
+            if let Some(obj) = v["paths"].as_object() {
+                for (k, arr) in obj {
+                    if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
+                        self.node_paths.insert(id, path);
+                    }
                 }
             }
         }
@@ -181,7 +187,11 @@ found === null ? "" : String(found);
         let pid = self.tree_pid.context("no window selected; run `tree` first")?;
         let win_idx = self.tree_window_index.context("no window selected; run `tree` first")?;
         let path = self.node_paths.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
+        let node = self.nodes.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
         let path_json = serde_json::to_string(path)?;
+        let expected_win_title = serde_json::to_string(self.tree_window_title.as_deref().unwrap_or(""))?;
+        let expected_role = serde_json::to_string(&node.role)?;
+        let expected_name = serde_json::to_string(&node.name)?;
         let script = format!(
             r#"
 const se = Application("System Events");
@@ -190,10 +200,21 @@ if (!procs.length) throw new Error("target process no longer running");
 const wins = procs[0].windows();
 if ({win_idx} >= wins.length) throw new Error("target window no longer open");
 let el = wins[{win_idx}];
+let liveWinTitle = "";
+try {{ liveWinTitle = String(el.name() || ""); }} catch (e) {{}}
+if ({expected_win_title} && liveWinTitle !== {expected_win_title}) {{
+  throw new Error("window order or title changed; re-run tree");
+}}
 for (const idx of {path_json}) {{
   const kids = el.uiElements();
   if (idx >= kids.length) throw new Error("UI element path changed; re-run tree");
   el = kids[idx];
+}}
+let liveRole = "element", liveName = "";
+try {{ liveRole = String(el.role() || "element").replace(/^AX/, "").toLowerCase(); }} catch (e) {{}}
+try {{ liveName = String(el.title() || el.description() || el.name() || ""); }} catch (e) {{}}
+if (liveRole !== {expected_role} || ({expected_name} && liveName !== {expected_name})) {{
+  throw new Error("UI element changed at path (expected " + {expected_role} + " " + {expected_name} + ", got " + liveRole + " " + liveName + "); re-run tree");
 }}
 {action_js}
 "#
@@ -220,7 +241,8 @@ impl Platform for Mac {
                 let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
                 let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8) as u32;
                 let max = p.get("max").and_then(Value::as_u64).unwrap_or(300) as usize;
-                let (nodes, truncated) = self.tree(win, pid, depth, max)?;
+                let no_cache = p.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+                let (nodes, truncated) = self.tree(win, pid, depth, max, no_cache)?;
                 Ok(json!({ "nodes": nodes, "truncated": truncated }))
             }
             "wait" => {
@@ -230,7 +252,7 @@ impl Platform for Mac {
                 let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
                 let start = Instant::now();
                 loop {
-                    if let Ok((nodes, _)) = self.tree(win, pid, 8, 300)
+                    if let Ok((nodes, _)) = self.tree(win, pid, 8, 300, true)
                         && let Some(found) = nodes.into_iter().find(|n| {
                             n.name.to_lowercase().contains(&text)
                                 || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))

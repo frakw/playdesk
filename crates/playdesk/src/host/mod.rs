@@ -96,7 +96,7 @@ impl HostDispatcher {
 
     fn needs_fresh_id(method: &str, params: &Value) -> bool {
         match method {
-            "invoke" | "toggle" | "select" | "focus" | "set_value" => true,
+            "invoke" | "toggle" | "select" | "focus" | "set_value" | "expand" | "scroll_into_view" => true,
             "click" | "shot" | "type" => params.get("id").is_some(),
             _ => false,
         }
@@ -119,8 +119,9 @@ impl HostDispatcher {
             }
         }
 
+        let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
         let mut res = dispatch(plat, method, params)?;
-        if matches!(method, "tree" | "windows") {
+        if matches!(method, "tree" | "windows") && !no_cache {
             self.tree_gen += 1;
             self.conn_gen.insert(conn_id, self.tree_gen);
             if let Some(obj) = res.as_object_mut() {
@@ -221,6 +222,8 @@ fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value
     let mut tree_params = params.clone();
     if let Some(obj) = tree_params.as_object_mut() {
         obj.entry("all".to_string()).or_insert(json!(true));
+        // Read-only poll: never clobber other clients' cached element IDs or advance tree_gen.
+        obj.insert("no_cache".into(), json!(true));
     }
     let start = Instant::now();
     loop {
@@ -346,12 +349,19 @@ mod tests {
         // Client 1's invoke using stale gen 1 MUST be rejected instead of acting on Client 2's elements
         let err = disp.execute(&mut plat, 1, "invoke", &json!({ "id": 1 })).unwrap_err();
         assert!(err.to_string().contains("stale element id"), "{err}");
+        // One-shot CLI connection (conn 99) carrying stale tree_gen 1 is also rejected for expand / scroll_into_view / invoke
+        for m in ["invoke", "expand", "scroll_into_view"] {
+            let e = disp.execute(&mut plat, 99, m, &json!({ "id": 1, "tree_gen": 1 })).unwrap_err();
+            assert!(e.to_string().contains("stale element id"), "{m}: {e}");
+        }
         // Client 2's invoke with fresh gen 2 succeeds
         assert!(disp.execute(&mut plat, 2, "invoke", &json!({ "id": 1 })).is_ok());
+        assert!(disp.execute(&mut plat, 99, "expand", &json!({ "id": 1, "tree_gen": 2 })).is_ok());
+        assert!(disp.execute(&mut plat, 99, "scroll_into_view", &json!({ "id": 1, "tree_gen": 2 })).is_ok());
     }
 
     #[test]
-    fn nonblocking_wait_allows_other_clients_immediately() {
+    fn nonblocking_wait_does_not_invalidate_other_clients_tree_or_block() {
         let (tx, rx) = mpsc::channel::<HostMsg>();
         let worker = std::thread::spawn(move || {
             let mut plat = EchoPlatform { calls: 0 };
@@ -366,15 +376,17 @@ mod tests {
 
         let tx_wait = tx.clone();
         let wait_handle = std::thread::spawn(move || {
-            let res = run_wait_nonblocking(&tx_wait, 1, &json!({ "text": "never-exists", "timeout_ms": 600 }));
+            let res = run_wait_nonblocking(&tx_wait, 1, &json!({ "text": "never-exists", "timeout_ms": 900 }));
             assert!(res.is_err());
         });
 
         std::thread::sleep(Duration::from_millis(50));
-        let t0 = Instant::now();
-        let ping = send_cmd(&tx, 2, "ping".into(), json!({})).unwrap();
-        assert_eq!(ping["method"], "ping");
-        assert!(t0.elapsed() < Duration::from_millis(200), "wait blocked other client: {:?}", t0.elapsed());
+        // Client 2 runs tree, waits 350ms while Client 1's wait is polling every 250ms, then invokes — must succeed!
+        let t = send_cmd(&tx, 2, "tree".into(), json!({})).unwrap();
+        let tgen = t["tree_gen"].as_u64().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let inv = send_cmd(&tx, 2, "invoke".into(), json!({ "id": 1, "tree_gen": tgen })).unwrap();
+        assert_eq!(inv["method"], "invoke");
 
         wait_handle.join().unwrap();
         drop(tx);

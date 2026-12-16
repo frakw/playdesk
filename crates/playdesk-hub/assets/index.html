@@ -251,10 +251,10 @@
     </div>
     <div class="header-right">
       <span class="pill"><span class="dot" id="sse-dot"></span><span id="sse-label">Connecting</span></span>
-      <a class="btn" id="web-preview-btn" href="/web-preview/" target="_blank" style="display:none">
+      <button class="btn" id="web-preview-btn" onclick="openWebPreview()" style="display:none">
         <span>Web Preview</span>
         <svg class="icon" viewBox="0 0 24 24"><path d="M7 17L17 7M9 7h8v8"/></svg>
-      </a>
+      </button>
       <button class="btn primary" onclick="openWorkerModal()">Pair Worker</button>
       <button class="btn" id="logout-btn" style="display:none" onclick="logoutHub()">Sign Out</button>
     </div>
@@ -774,6 +774,15 @@ function switchTab(t) {
   document.getElementById('panel-screenshots').style.display = t === 'screenshots' ? 'block' : 'none';
   document.getElementById('panel-compare').style.display = t === 'compare' ? 'block' : 'none';
   document.getElementById('panel-devlogs').style.display = t === 'devlogs' ? 'block' : 'none';
+}
+
+async function openWebPreview() {
+  const r = await fetch('/api/preview/session', { method: 'POST' });
+  if (!r.ok) return;
+  const d = await r.json();
+  const host = window.location.hostname || '127.0.0.1';
+  const proto = window.location.protocol || 'http:';
+  window.open(`${proto}//${host}:${d.preview_port}/_auth?pt=${encodeURIComponent(d.ticket)}`, '_blank', 'noopener');
 }
 
 function openWorkerModal() { document.getElementById('worker-modal').classList.add('open'); }

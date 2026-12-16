@@ -62,7 +62,7 @@ impl Android {
         Ok(out.stdout)
     }
 
-    fn dump_tree(&mut self, max_nodes: usize, include_all: bool) -> Result<(Vec<Node>, bool)> {
+    fn dump_tree(&mut self, max_nodes: usize, include_all: bool, no_cache: bool) -> Result<(Vec<Node>, bool)> {
         let mut xml = String::new();
         for _ in 0..3 {
             let _ = self.adb_text(&["shell", "uiautomator", "dump", "/sdcard/playdesk_ui.xml"]);
@@ -80,11 +80,13 @@ impl Android {
         let all_nodes = parse_uiautomator_xml(&xml, include_all);
         let truncated = all_nodes.len() > max_nodes;
         let nodes: Vec<Node> = all_nodes.into_iter().take(max_nodes).collect();
-        self.nodes.clear();
-        for n in &nodes {
-            self.nodes.insert(n.id, n.clone());
+        if !no_cache {
+            self.nodes.clear();
+            for n in &nodes {
+                self.nodes.insert(n.id, n.clone());
+            }
+            save_node_cache(&self.cache_path, &nodes);
         }
-        save_node_cache(&self.cache_path, &nodes);
         Ok((nodes, truncated))
     }
 
@@ -142,7 +144,8 @@ impl Platform for Android {
             "tree" => {
                 let max = p.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
-                let (nodes, truncated) = self.dump_tree(max, all)?;
+                let no_cache = p.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+                let (nodes, truncated) = self.dump_tree(max, all, no_cache)?;
                 Ok(json!({ "nodes": nodes, "truncated": truncated }))
             }
             "wait" => {
@@ -150,7 +153,7 @@ impl Platform for Android {
                 let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
                 let start = Instant::now();
                 loop {
-                    if let Ok((nodes, _)) = self.dump_tree(400, true)
+                    if let Ok((nodes, _)) = self.dump_tree(400, true, true)
                         && let Some(found) = nodes.into_iter().find(|n| {
                             n.name.to_lowercase().contains(&text)
                                 || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))

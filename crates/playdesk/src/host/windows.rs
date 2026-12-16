@@ -128,7 +128,10 @@ impl Win {
         let max_depth = params.get("depth").and_then(Value::as_u64).unwrap_or(14) as u16;
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
-        self.cache.clear();
+        let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+        if !no_cache {
+            self.cache.clear();
+        }
         let mut nodes = Vec::new();
         let mut stack = vec![(win, 0u16)];
         let mut truncated = false;
@@ -153,7 +156,9 @@ impl Win {
                     stack.push((k, depth + 1));
                 }
             }
-            self.cache.insert(id, e);
+            if !no_cache {
+                self.cache.insert(id, e);
+            }
         }
         Ok(json!({ "nodes": nodes, "truncated": truncated }))
     }

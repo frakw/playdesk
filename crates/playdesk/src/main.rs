@@ -211,7 +211,15 @@ fn main() -> Result<()> {
         }
     };
 
-    let params = strip_nulls(params);
+    let mut params = strip_nulls(params);
+    let target_key = cli_target_key(cli.ssh.as_deref(), adb_opt.as_ref());
+    if method_uses_element_id(method, &params)
+        && let Some(tgen) = load_cli_tree_gen(&target_key)
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.entry("tree_gen".to_string()).or_insert(json!(tgen));
+    }
+
     let v = if let Some(serial) = adb_opt {
         let mut android = host::android::Android::new(serial);
         host::dispatch(&mut android, method, &params)?
@@ -224,6 +232,12 @@ fn main() -> Result<()> {
         let mut c = pipe::Client::connect()?;
         c.call(method, params)?
     };
+
+    if matches!(method, "tree" | "windows")
+        && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
+    {
+        save_cli_tree_gen(&target_key, tgen);
+    }
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -256,6 +270,43 @@ fn call_over_ssh(host: &str, remote_bin: &str, method: &str, params: Value) -> R
     match (r.result, r.error) {
         (_, Some(e)) => bail!("{e}"),
         (r, None) => Ok(r.unwrap_or(Value::Null)),
+    }
+}
+
+fn method_uses_element_id(method: &str, params: &Value) -> bool {
+    match method {
+        "invoke" | "toggle" | "select" | "focus" | "set_value" | "expand" | "scroll_into_view" => true,
+        "click" | "shot" | "type" => params.get("id").is_some(),
+        _ => false,
+    }
+}
+
+fn cli_target_key(ssh: Option<&str>, adb: Option<&Option<String>>) -> String {
+    let raw = if let Some(s) = adb {
+        format!("adb-{}", s.as_deref().unwrap_or("default"))
+    } else if let Some(h) = ssh {
+        format!("ssh-{h}")
+    } else {
+        format!("local-{}", pipe::user_name())
+    };
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect()
+}
+
+fn cli_tree_gen_path(key: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("playdesk-treegen-{key}.txt"))
+}
+
+fn load_cli_tree_gen(key: &str) -> Option<u64> {
+    std::fs::read_to_string(cli_tree_gen_path(key)).ok()?.trim().parse().ok()
+}
+
+fn save_cli_tree_gen(key: &str, tgen: u64) {
+    let p = cli_tree_gen_path(key);
+    let tmp = p.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{tgen}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
     }
 }
 

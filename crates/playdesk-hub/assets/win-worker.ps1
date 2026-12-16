@@ -61,38 +61,51 @@ function Send-Log([string]$JobId, [string[]]$Lines, [string]$Summary = $null) {
     } catch {}
 }
 
+function Quote-WinArg([string]$Arg) {
+    if ($Arg -match '[\s"]') {
+        return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }
+    return $Arg
+}
+
 function Invoke-WithHeartbeat([string]$JobId, [string]$Exe, [string[]]$ArgsList, [string]$WorkDirPath) {
-    $outFile = Join-Path $env:TEMP "playdesk-out-$JobId.log"
-    $errFile = Join-Path $env:TEMP "playdesk-err-$JobId.log"
-    Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
-    $proc = Start-Process -FilePath $Exe -ArgumentList $ArgsList -WorkingDirectory $WorkDirPath `
-        -RedirectStandardOutput $outFile -RedirectStandardError $errFile -NoNewWindow -PassThru
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (($ArgsList | ForEach-Object { Quote-WinArg $_ }) -join " ")
+    $psi.WorkingDirectory = $WorkDirPath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    # Read Handle eagerly so ExitCode is always populated on Windows PowerShell 5.1.
+    $null = $proc.Handle
+
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
     $lastHb = Get-Date
-    $sentLines = 0
-    while (-not $proc.HasExited) {
-        Start-Sleep -Milliseconds 1000
+    while (-not $proc.WaitForExit(1000)) {
         if (((Get-Date) - $lastHb).TotalSeconds -ge 15) {
             Send-Heartbeat "busy" $JobId
             $lastHb = Get-Date
         }
-        $combined = @()
-        if (Test-Path $outFile) { $combined += (Get-Content $outFile -ErrorAction SilentlyContinue) }
-        if (Test-Path $errFile) { $combined += (Get-Content $errFile -ErrorAction SilentlyContinue) }
-        if ($combined.Count -gt $sentLines) {
-            $chunk = $combined[$sentLines..($combined.Count - 1)]
-            $sentLines = $combined.Count
-            Send-Log $JobId $chunk
-        }
     }
     $proc.WaitForExit()
-    $combined = @()
-    if (Test-Path $outFile) { $combined += (Get-Content $outFile -ErrorAction SilentlyContinue) }
-    if (Test-Path $errFile) { $combined += (Get-Content $errFile -ErrorAction SilentlyContinue) }
-    if ($combined.Count -gt $sentLines) {
-        Send-Log $JobId $combined[$sentLines..($combined.Count - 1)]
+    $exitCode = [int]$proc.ExitCode
+    $stdoutText = $outTask.GetAwaiter().GetResult()
+    $stderrText = $errTask.GetAwaiter().GetResult()
+    $allLines = @()
+    if ($stdoutText) { $allLines += ($stdoutText -split "`r?`n") }
+    if ($stderrText) { $allLines += ($stderrText -split "`r?`n") }
+    $allLines = @($allLines | Where-Object { $_ -ne "" })
+    if ($allLines.Count -gt 0) {
+        Send-Log $JobId ($allLines | Select-Object -Last 200)
     }
-    Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
-    return $proc.ExitCode
+    $proc.Dispose()
+    return $exitCode
 }
 
 function Run-WindowsBuild([string]$JobId) {
