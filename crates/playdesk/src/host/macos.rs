@@ -47,30 +47,36 @@ impl Mac {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn list_windows(&self) -> Result<Vec<Node>> {
-        let script = r#"
+    fn list_windows(&mut self) -> Result<Vec<Node>> {
+        let start_id = self.next_id;
+        let script = format!(
+            r#"
 const se = Application("System Events");
 const out = [];
-let id = 1;
-for (const p of se.applicationProcesses.whose({ backgroundOnly: false })()) {
+let id = {start_id};
+for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
   let pid = 0;
-  try { pid = p.unixId(); } catch (e) {}
+  try {{ pid = p.unixId(); }} catch (e) {{}}
   let pname = "";
-  try { pname = p.name(); } catch (e) {}
+  try {{ pname = p.name(); }} catch (e) {{}}
   let wins = [];
-  try { wins = p.windows(); } catch (e) {}
-  for (const w of wins) {
+  try {{ wins = p.windows(); }} catch (e) {{}}
+  for (const w of wins) {{
     let title = pname;
-    try { const t = w.name(); if (t) title = t; } catch (e) {}
+    try {{ const t = w.name(); if (t) title = t; }} catch (e) {{}}
     let pos = [0, 0], sz = [0, 0];
-    try { pos = w.position(); sz = w.size(); } catch (e) {}
-    out.push({ id: id++, depth: 0, role: "window", name: title, rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: pid });
-  }
-}
+    try {{ pos = w.position(); sz = w.size(); }} catch (e) {{}}
+    out.push({{ id: id++, depth: 0, role: "window", name: title, rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: pid }});
+  }}
+}}
 JSON.stringify(out);
-"#;
-        let raw = Self::run_jxa(script)?;
+"#
+        );
+        let raw = Self::run_jxa(&script)?;
         let nodes: Vec<Node> = serde_json::from_str(&raw).unwrap_or_default();
+        if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
+            self.next_id = max_seen.checked_add(1).unwrap_or(1);
+        }
         Ok(nodes)
     }
 

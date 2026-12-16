@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "playdesk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "atspi",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "playdesk-hub"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "chrono",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "playdesk-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "interprocess",

@@ -114,7 +114,7 @@ Playdesk Win UIA (headless)     ████████████████
 
 ### 1. Download prebuilt binary or build from source
 
-Grab `v0.1.0` binaries for Linux, Windows, and macOS Apple Silicon from [GitHub Releases](https://github.com/frakw/playdesk/releases), or build with Rust 1.90+:
+Grab `v0.1.1` binaries for Linux, Windows, and macOS Apple Silicon from [GitHub Releases](https://github.com/frakw/playdesk/releases), or build with Rust 1.90+:
 
 ```bash
 git clone https://github.com/frakw/playdesk.git

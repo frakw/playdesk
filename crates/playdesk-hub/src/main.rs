@@ -1685,6 +1685,14 @@ async fn preview_redeem_ticket(State(state): State<Arc<HubState>>, Query(q): Que
     };
     let psid = new_session_id();
     {
+        // Hold `sessions` while verifying parent liveness and inserting the preview session so a
+        // concurrent logout/eviction cannot race past ticket redemption.
+        let sessions = state.sessions.lock().await;
+        if let Some(ref owner) = parent_sid
+            && !sessions.iter().any(|active| ct_eq(active, owner))
+        {
+            return (StatusCode::UNAUTHORIZED, "parent hub session was revoked").into_response();
+        }
         let mut ps = state.preview_sessions.lock().await;
         if ps.len() >= MAX_ACTIVE_SESSIONS {
             ps.clear();
@@ -1705,8 +1713,18 @@ async fn preview_auth_middleware(State(state): State<Arc<HubState>>, req: Reques
     }
     let ok = match extract_cookie_named(req.headers(), PREVIEW_COOKIE_NAME) {
         Some(cand) => {
-            let ps = state.preview_sessions.lock().await;
-            ps.keys().any(|active| ct_eq(active, &cand))
+            let parent = {
+                let ps = state.preview_sessions.lock().await;
+                ps.iter().find(|(active, _)| ct_eq(active, &cand)).map(|(_, owner)| owner.clone())
+            };
+            match parent {
+                None => false,
+                Some(None) => true,
+                Some(Some(owner)) => {
+                    let sessions = state.sessions.lock().await;
+                    sessions.iter().any(|active| ct_eq(active, &owner))
+                }
+            }
         }
         None => false,
     };

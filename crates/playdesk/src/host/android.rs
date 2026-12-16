@@ -85,7 +85,12 @@ impl Android {
         if xml.is_empty() {
             bail!("uiautomator dump returned empty hierarchy (is an Android device or emulator online?)");
         }
-        let all_nodes = parse_uiautomator_xml_from(&xml, include_all, self.next_id);
+        // Lock per-device cache across processes (e.g. concurrent `--adb` CLI and `--adb mcp`),
+        // reload the latest `next_id`, number nodes monotonically, and atomically persist.
+        let _lock = acquire_cache_lock(&self.cache_path)?;
+        let (_, disk_next_id) = load_node_cache(&self.cache_path);
+        let start_id = self.next_id.max(disk_next_id).max(1);
+        let all_nodes = parse_uiautomator_xml_from(&xml, include_all, start_id);
         let truncated = all_nodes.len() > max_nodes;
         let nodes: Vec<Node> = all_nodes.into_iter().take(max_nodes).collect();
         if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
@@ -96,7 +101,7 @@ impl Android {
             for n in &nodes {
                 self.nodes.insert(n.id, n.clone());
             }
-            save_node_cache(&self.cache_path, self.next_id, &nodes);
+            save_node_cache(&self.cache_path, self.next_id, &nodes)?;
         }
         Ok((nodes, truncated))
     }
@@ -138,8 +143,11 @@ impl Platform for Android {
         match method {
             "windows" => {
                 let (title, rect) = self.current_activity();
+                let (_, disk_next_id) = load_node_cache(&self.cache_path);
+                let id = self.next_id.max(disk_next_id).max(1);
+                self.next_id = id.checked_add(1).unwrap_or(1);
                 let node = Node {
-                    id: 1,
+                    id,
                     depth: 0,
                     role: "window".into(),
                     name: title,
@@ -330,14 +338,48 @@ fn load_node_cache(path: &PathBuf) -> (HashMap<u32, Node>, u32) {
     (HashMap::new(), 1)
 }
 
-fn save_node_cache(path: &PathBuf, next_id: u32, nodes: &[Node]) {
-    let cache = AndroidNodeCache { next_id, nodes: nodes.to_vec() };
-    if let Ok(json) = serde_json::to_string(&cache) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+struct CacheLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for CacheLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn acquire_cache_lock(cache_path: &std::path::Path) -> Result<CacheLockGuard> {
+    let lock_path = cache_path.with_extension("lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_path) {
+            Ok(_) => return Ok(CacheLockGuard { lock_path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recover from a stale lock left behind by a crashed process (>10s old)
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(mod_t) = meta.modified()
+                    && mod_t.elapsed().unwrap_or_default() > Duration::from_secs(10)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    bail!("timed out acquiring Android node cache lock {}", lock_path.display());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e).with_context(|| format!("create lock {}", lock_path.display())),
         }
     }
+}
+
+fn save_node_cache(path: &PathBuf, next_id: u32, nodes: &[Node]) -> Result<()> {
+    let cache = AndroidNodeCache { next_id, nodes: nodes.to_vec() };
+    let json = serde_json::to_string(&cache)?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, json).with_context(|| format!("write Android node cache {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("commit Android node cache {}", path.display()))?;
+    Ok(())
 }
 
 /// Safely encode text for `adb shell input text <arg>`.
@@ -529,14 +571,19 @@ mod tests {
             actions: vec!["invoke".into()],
             pid: None,
         }];
-        save_node_cache(&path, 51, &sample);
+        save_node_cache(&path, 51, &sample).unwrap();
         let drv = Android::new(Some(serial));
         assert_eq!(drv.node_center(1).unwrap(), (250, 250));
         assert_eq!(drv.next_id, 51);
-        // Subsequent tree numbering continues from 51 so stale ID 1 is never reused
+        // A second process writing next_id=80 is observed via lock + reload before numbering
+        {
+            let _guard = acquire_cache_lock(&path).unwrap();
+            save_node_cache(&path, 80, &sample).unwrap();
+        }
+        let (_, reloaded_next) = load_node_cache(&path);
         let xml = r#"<hierarchy><node class="android.widget.Button" text="DeleteAll" clickable="true" bounds="[0,0][100,50]" /></hierarchy>"#;
-        let next_nodes = parse_uiautomator_xml_from(xml, false, drv.next_id);
-        assert_eq!(next_nodes[0].id, 51);
+        let next_nodes = parse_uiautomator_xml_from(xml, false, drv.next_id.max(reloaded_next));
+        assert_eq!(next_nodes[0].id, 80);
         let _ = std::fs::remove_file(&path);
     }
 

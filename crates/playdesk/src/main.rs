@@ -423,16 +423,16 @@ fn bridge() -> Result<()> {
             break;
         }
     }
-    if st.0 == 0 {
-        // All in-flight responses have been flushed to stdout; exit cleanly without blocking on
-        // the host's idle read_line() (named pipes on Windows have no half-close).
-        drop(st);
-        let _ = std::io::stdout().flush();
+    let pending_left = st.0;
+    drop(st);
+    let _ = std::io::stdout().flush();
+    // Exit cleanly without blocking on the host's idle read_line() (and never hang past the 30s
+    // timeout if the host stops responding).
+    if pending_left == 0 {
         std::process::exit(0);
     }
-    drop(st);
-    let _ = to_stdout.join();
-    Ok(())
+    drop(to_stdout);
+    std::process::exit(1);
 }
 
 fn install() -> Result<()> {
