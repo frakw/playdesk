@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -14,12 +15,15 @@ pub struct Android {
     adb_bin: String,
     serial: Option<String>,
     nodes: HashMap<u32, Node>,
+    cache_path: PathBuf,
 }
 
 impl Android {
     pub fn new(serial: Option<String>) -> Self {
         let adb_bin = resolve_adb();
-        Self { adb_bin, serial, nodes: HashMap::new() }
+        let cache_path = node_cache_path(serial.as_deref());
+        let nodes = load_node_cache(&cache_path);
+        Self { adb_bin, serial, nodes, cache_path }
     }
 
     fn adb_cmd(&self) -> Command {
@@ -80,6 +84,7 @@ impl Android {
         for n in &nodes {
             self.nodes.insert(n.id, n.clone());
         }
+        save_node_cache(&self.cache_path, &nodes);
         Ok((nodes, truncated))
     }
 
@@ -185,7 +190,7 @@ impl Platform for Android {
                     let _ = self.tap_xy(x, y);
                     std::thread::sleep(Duration::from_millis(150));
                 }
-                let escaped = text.replace(' ', "%s");
+                let escaped = escape_android_input_text(text)?;
                 self.adb_text(&["shell", "input", "text", &escaped])?;
                 Ok(json!({ "ok": "typed" }))
             }
@@ -202,7 +207,12 @@ impl Platform for Android {
                     "left" => "21",
                     "right" => "22",
                     "menu" => "82",
-                    other => other,
+                    other => {
+                        if other.is_empty() || !other.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            bail!("invalid Android keyevent `{other}`");
+                        }
+                        other
+                    }
                 };
                 self.adb_text(&["shell", "input", "keyevent", code])?;
                 Ok(json!({ "ok": format!("keyevent {code}") }))
@@ -220,6 +230,13 @@ impl Platform for Android {
             }
             "launch" => {
                 let cmd = p.get("cmd").and_then(Value::as_str).context("missing package or component in cmd")?;
+                if cmd.is_empty()
+                    || !cmd
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'$'))
+                {
+                    bail!("invalid Android package or component `{cmd}`");
+                }
                 if cmd.contains('/') {
                     self.adb_text(&["shell", "am", "start", "-n", cmd])?;
                 } else {
@@ -271,6 +288,50 @@ fn resolve_adb() -> String {
         }
     }
     "adb".into()
+}
+
+fn node_cache_path(serial: Option<&str>) -> PathBuf {
+    let key: String = serial
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!("playdesk-adb-nodes-{key}.json"))
+}
+
+fn load_node_cache(path: &PathBuf) -> HashMap<u32, Node> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(nodes) = serde_json::from_str::<Vec<Node>>(&raw) else {
+        return HashMap::new();
+    };
+    nodes.into_iter().map(|n| (n.id, n)).collect()
+}
+
+fn save_node_cache(path: &PathBuf, nodes: &[Node]) {
+    if let Ok(json) = serde_json::to_string(nodes) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Safely encode text for `adb shell input text <arg>`.
+///
+/// `adb shell` joins arguments with spaces and runs them through `/system/bin/sh -c` on the device.
+/// We encode spaces as `%s` (Android `input text` convention) and wrap the entire value in POSIX
+/// single quotes (`'` escaped as `'\''`) so shell metacharacters like `;`, `&`, `|`, `$()`, `` ` ``,
+/// and quotes are never interpreted by the device shell.
+pub fn escape_android_input_text(text: &str) -> Result<String> {
+    if text.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        bail!("control characters (NUL/CR/LF) are not supported in `input text`");
+    }
+    let with_spaces = text.replace(' ', "%s");
+    let quoted = with_spaces.replace('\'', r"'\''");
+    Ok(format!("'{quoted}'"))
 }
 
 fn attr<'a>(tag: &'a str, key: &str) -> &'a str {
@@ -399,5 +460,38 @@ mod tests {
         assert_eq!(nodes[1].role, "edittext");
         assert_eq!(nodes[1].name, "Username");
         assert!(nodes[1].actions.contains(&"set_value".to_string()));
+    }
+
+    #[test]
+    fn escape_android_input_text_neutralizes_shell_metachars() {
+        assert_eq!(escape_android_input_text("hello world").unwrap(), "'hello%sworld'");
+        let malicious = "a; id && echo 'pwn' $(whoami) | `cat`";
+        let escaped = escape_android_input_text(malicious).unwrap();
+        assert!(escaped.starts_with('\'') && escaped.ends_with('\''));
+        assert!(escaped.contains(r"'\''pwn'\''"));
+        assert!(!escaped.contains(' '));
+        assert!(escape_android_input_text("line1\nline2").is_err());
+    }
+
+    #[test]
+    fn node_cache_persists_across_android_cli_invocations() {
+        let serial = format!("test-serial-{}", std::process::id());
+        let path = node_cache_path(Some(&serial));
+        let sample = vec![Node {
+            id: 1,
+            depth: 0,
+            role: "button".into(),
+            name: "Submit".into(),
+            value: None,
+            automation_id: "btn_submit".into(),
+            rect: [100, 200, 300, 100],
+            states: vec![],
+            actions: vec!["invoke".into()],
+            pid: None,
+        }];
+        save_node_cache(&path, &sample);
+        let drv = Android::new(Some(serial));
+        assert_eq!(drv.node_center(1).unwrap(), (250, 250));
+        let _ = std::fs::remove_file(&path);
     }
 }

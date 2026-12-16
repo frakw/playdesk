@@ -7,8 +7,9 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{
         Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -41,6 +42,10 @@ const WIN_WORKER_PS1: &str = include_str!("../assets/win-worker.ps1");
 
 const MAX_LOG_LINES: usize = 3500;
 const MAX_UPLOAD_BYTES: usize = 600 * 1024 * 1024; // 600 MiB
+const MAX_JOBS_IN_MEMORY: usize = 200;
+const WORKER_OFFLINE_SECS: u64 = 20;
+const WORKER_STALE_JOB_SECS: u64 = 60;
+const SESSION_COOKIE_NAME: &str = "playdesk_session";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TargetSpec {
@@ -314,6 +319,7 @@ struct HubState {
     repo_dir: PathBuf,
     scripts_dir: PathBuf,
     token: String,
+    session_token: String,
     port: u16,
     jobs: Mutex<Vec<Job>>,
     workers: Mutex<HashMap<String, WorkerRecord>>,
@@ -358,10 +364,12 @@ impl HubState {
     }
 
     async fn append_logs(&self, job_id: &str, lines: Vec<String>) {
-        if lines.is_empty() {
+        if lines.is_empty() || !is_safe_id(job_id) {
             return;
         }
-        let log_file = self.data_dir.join("logs").join(format!("{job_id}.log"));
+        let Some(log_file) = safe_child_path(&self.data_dir.join("logs"), &format!("{job_id}.log")) else {
+            return;
+        };
         if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open(&log_file).await {
             use tokio::io::AsyncWriteExt;
             let mut buf = String::new();
@@ -422,12 +430,125 @@ fn load_jobs(data_dir: &FsPath) -> Vec<Job> {
     jobs
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn derive_session_token(token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"playdesk-hub-session-v1:");
+    h.update(token.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn safe_child_path(base: &FsPath, name: &str) -> Option<PathBuf> {
+    let p = FsPath::new(name);
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(base.join(name)),
+        _ => None,
+    }
+}
+
+fn is_safe_hub_url(url: &str) -> bool {
+    if url.len() > 256 || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return false;
+    }
+    url.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']')
+    })
+}
+
 fn check_token(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .is_some_and(|t| t == expected)
+        .is_some_and(|t| ct_eq(t, expected))
+}
+
+fn check_session_cookie(headers: &HeaderMap, expected_session: &str) -> bool {
+    for hv in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hv.to_str() else { continue };
+        for pair in raw.split(';') {
+            let pair = pair.trim();
+            if let Some(val) = pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+                && ct_eq(val.trim(), expected_session)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_auth(headers: &HeaderMap, state: &HubState) -> bool {
+    check_token(headers, &state.token) || check_session_cookie(headers, &state.session_token)
+}
+
+fn check_origin(headers: &HeaderMap) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.eq_ignore_ascii_case("cross-site")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|s| s.trim_end_matches('/'));
+    origin_host.is_some_and(|oh| oh.eq_ignore_ascii_case(host))
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "authentication required" }))).into_response()
+}
+
+fn forbidden_origin() -> Response {
+    (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "cross-origin request rejected" }))).into_response()
+}
+
+fn bad_job_id() -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid job id" }))).into_response()
+}
+
+fn prune_jobs(jobs: &mut Vec<Job>, cancelled: &mut HashMap<String, bool>) {
+    if jobs.len() <= MAX_JOBS_IN_MEMORY {
+        return;
+    }
+    let mut keep_completed = MAX_JOBS_IN_MEMORY;
+    let mut kept = Vec::with_capacity(MAX_JOBS_IN_MEMORY + 16);
+    for j in jobs.drain(..) {
+        if matches!(j.status, JobStatus::Queued | JobStatus::Running) {
+            kept.push(j);
+        } else if keep_completed > 0 {
+            keep_completed -= 1;
+            kept.push(j);
+        } else {
+            cancelled.remove(&j.id);
+        }
+    }
+    *jobs = kept;
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -546,7 +667,42 @@ async fn collect_local_telemetry(repo_dir: &FsPath, data_dir: &FsPath) -> LocalT
     }
 }
 
-async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct LoginReq {
+    token: String,
+}
+
+async fn api_auth_login(State(state): State<Arc<HubState>>, headers: HeaderMap, Json(req): Json<LoginReq>) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !ct_eq(req.token.trim(), &state.token) {
+        return unauthorized();
+    }
+    let cookie = format!("{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/", state.session_token);
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_auth_logout(headers: HeaderMap) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_state(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     let local = state.local.lock().await.clone();
     let mut workers: Vec<WorkerRecord> = state.workers.lock().await.values().cloned().collect();
     workers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
@@ -632,18 +788,21 @@ async fn api_state(State(state): State<Arc<HubState>>) -> impl IntoResponse {
             "port": state.port,
             "preferred_url": format!("http://{preferred_ip}:{}", state.port),
             "all_urls": local.ips.iter().map(|ip| format!("http://{ip}:{}", state.port)).collect::<Vec<_>>(),
-            "token": state.token,
         }
     }))
+    .into_response()
 }
 
-async fn api_events(State(state): State<Arc<HubState>>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+async fn api_events(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     let rx = state.tx.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(ev) => serde_json::to_string(&ev).ok().map(|data| Ok(Event::default().data(data))),
+        Ok(ev) => serde_json::to_string(&ev).ok().map(|data| Ok::<Event, Infallible>(Event::default().data(data))),
         Err(_) => None,
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -651,7 +810,13 @@ struct CreateJobReq {
     target: String,
 }
 
-async fn api_create_job(State(state): State<Arc<HubState>>, Json(req): Json<CreateJobReq>) -> Response {
+async fn api_create_job(State(state): State<Arc<HubState>>, headers: HeaderMap, Json(req): Json<CreateJobReq>) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     let Some(spec) = state.target_spec(&req.target).cloned() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -688,7 +853,9 @@ async fn api_create_job(State(state): State<Arc<HubState>>, Json(req): Json<Crea
     };
     {
         let mut jobs = state.jobs.lock().await;
+        let mut cancelled = state.cancelled.lock().await;
         jobs.insert(0, job.clone());
+        prune_jobs(&mut jobs, &mut cancelled);
     }
     state.save_jobs().await;
     state.emit(SseEvent::JobChanged { job_id: id.clone(), status: JobStatus::Queued });
@@ -701,7 +868,16 @@ async fn api_create_job(State(state): State<Arc<HubState>>, Json(req): Json<Crea
     (StatusCode::CREATED, Json(job)).into_response()
 }
 
-async fn api_cancel_job(State(state): State<Arc<HubState>>, Path(id): Path<String>) -> Response {
+async fn api_cancel_job(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
+    }
     state.cancelled.lock().await.insert(id.clone(), true);
     let mut changed = false;
     {
@@ -723,9 +899,16 @@ async fn api_cancel_job(State(state): State<Arc<HubState>>, Path(id): Path<Strin
     Json(serde_json::json!({ "ok": changed })).into_response()
 }
 
-async fn api_job_log(State(state): State<Arc<HubState>>, Path(id): Path<String>) -> Response {
-    let safe_id = sanitize_filename(&id);
-    let p = state.data_dir.join("logs").join(format!("{safe_id}.log"));
+async fn api_job_log(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
+    }
+    let Some(p) = safe_child_path(&state.data_dir.join("logs"), &format!("{id}.log")) else {
+        return bad_job_id();
+    };
     match tokio::fs::read_to_string(&p).await {
         Ok(text) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
         Err(_) => {
@@ -833,7 +1016,10 @@ struct WorkerLogReq {
 
 async fn api_worker_log(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<WorkerLogReq>) -> Response {
     if !check_token(&headers, &state.token) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
     }
     if let Some(sum) = req.summary {
         let mut jobs = state.jobs.lock().await;
@@ -854,7 +1040,10 @@ struct WorkerCompleteReq {
 
 async fn api_worker_complete(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<WorkerCompleteReq>) -> Response {
     if !check_token(&headers, &state.token) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
     }
     let final_status = if req.exit_code == 0 { JobStatus::Success } else { JobStatus::Failed };
     {
@@ -898,7 +1087,14 @@ async fn api_worker_upload(
     body: axum::body::Bytes,
 ) -> Response {
     if !check_token(&headers, &state.token) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
+    }
+    let job_exists = state.jobs.lock().await.iter().any(|j| j.id == id);
+    if !job_exists {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown job id" }))).into_response();
     }
     let clean_name = sanitize_filename(&q.name);
     let stored_name = format!("{id}-{clean_name}");
@@ -908,7 +1104,10 @@ async fn api_worker_upload(
     let size = body.len() as u64;
 
     let subdir = if q.kind == "screenshot" { "screenshots" } else { "artifacts" };
-    let dest = state.data_dir.join(subdir).join(&stored_name);
+    let base = state.data_dir.join(subdir);
+    let Some(dest) = safe_child_path(&base, &stored_name) else {
+        return bad_job_id();
+    };
     if let Err(e) = tokio::fs::write(&dest, &body).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
     }
@@ -948,7 +1147,10 @@ async fn api_worker_metrics(
     Json(metrics): Json<JobMetrics>,
 ) -> Response {
     if !check_token(&headers, &state.token) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid token" }))).into_response();
+        return unauthorized();
+    }
+    if !is_safe_id(&id) {
+        return bad_job_id();
     }
     let mut found = false;
     {
@@ -965,7 +1167,13 @@ async fn api_worker_metrics(
     Json(serde_json::json!({ "ok": found })).into_response()
 }
 
-async fn api_matrix_run(State(state): State<Arc<HubState>>) -> Response {
+async fn api_matrix_run(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !check_origin(&headers) {
+        return forbidden_origin();
+    }
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     let workers: Vec<WorkerRecord> = state.workers.lock().await.values().cloned().collect();
     let mac_online = workers.iter().any(|w| w.online && w.os == "macos");
     let win_online = workers.iter().any(|w| w.online && w.os == "windows");
@@ -1021,6 +1229,8 @@ async fn api_matrix_run(State(state): State<Arc<HubState>>) -> Response {
                 wake_worker = true;
             }
         }
+        let mut cancelled = state.cancelled.lock().await;
+        prune_jobs(&mut jobs, &mut cancelled);
     }
     state.save_jobs().await;
     state.emit(SseEvent::StateUpdated);
@@ -1131,8 +1341,12 @@ struct ClientLogsQuery {
 
 async fn api_client_logs_query(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
     Query(q): Query<ClientLogsQuery>,
 ) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     let limit = q.limit.unwrap_or(200).min(1000);
     let want_dev = q.device.as_deref().map(str::to_lowercase);
     let want_lvl = q.level.as_deref().map(str::to_ascii_uppercase);
@@ -1208,26 +1422,26 @@ struct SetupQuery {
     url: Option<String>,
 }
 
-fn check_setup_auth(headers: &HeaderMap, q: &SetupQuery, expected: &str) -> bool {
-    check_token(headers, expected) || q.token.as_deref() == Some(expected)
+fn check_setup_auth(headers: &HeaderMap, q: &SetupQuery, state: &HubState) -> bool {
+    check_auth(headers, state) || q.token.as_deref().is_some_and(|t| ct_eq(t, &state.token))
 }
 
 async fn setup_mac_worker_py(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state.token) {
+    if !check_setup_auth(&headers, &q, &state) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     ([(header::CONTENT_TYPE, "text/x-python; charset=utf-8")], MAC_WORKER_PY).into_response()
 }
 
 async fn setup_win_worker_ps1(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state.token) {
+    if !check_setup_auth(&headers, &q, &state) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], WIN_WORKER_PS1).into_response()
 }
 
 async fn setup_install_mac_sh(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SetupQuery>) -> Response {
-    if !check_setup_auth(&headers, &q, &state.token) {
+    if !check_setup_auth(&headers, &q, &state) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     let local = state.local.lock().await;
@@ -1239,7 +1453,11 @@ async fn setup_install_mac_sh(State(state): State<Arc<HubState>>, headers: Heade
         .cloned()
         .unwrap_or_else(|| "127.0.0.1".into());
     drop(local);
-    let hub_url = q.url.unwrap_or_else(|| format!("http://{default_ip}:{}", state.port));
+    let hub_url = match q.url {
+        Some(u) if is_safe_hub_url(&u) => u,
+        Some(_) => return (StatusCode::BAD_REQUEST, "invalid hub url").into_response(),
+        None => format!("http://{default_ip}:{}", state.port),
+    };
     let rendered = INSTALL_MAC_SH
         .replace("__HUB_URL__", &hub_url)
         .replace("__HUB_TOKEN__", &state.token);
@@ -1248,19 +1466,34 @@ async fn setup_install_mac_sh(State(state): State<Arc<HubState>>, headers: Heade
 
 async fn serve_data_file(base: PathBuf, name: String, content_type: &'static str) -> Response {
     let clean = sanitize_filename(&name);
-    let p = base.join(clean);
+    let Some(p) = safe_child_path(&base, &clean) else {
+        return (StatusCode::BAD_REQUEST, "invalid filename").into_response();
+    };
     match tokio::fs::read(&p).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, content_type)], bytes).into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
 
-async fn api_artifact_download(State(state): State<Arc<HubState>>, Path(name): Path<String>) -> Response {
+async fn api_artifact_download(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     serve_data_file(state.data_dir.join("artifacts"), name, "application/octet-stream").await
 }
 
-async fn api_screenshot_view(State(state): State<Arc<HubState>>, Path(name): Path<String>) -> Response {
+async fn api_screenshot_view(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    if !check_auth(&headers, &state) {
+        return unauthorized();
+    }
     serve_data_file(state.data_dir.join("screenshots"), name, "image/png").await
+}
+
+async fn require_auth_middleware(State(state): State<Arc<HubState>>, req: Request, next: Next) -> Response {
+    if !check_auth(req.headers(), &state) {
+        return unauthorized();
+    }
+    next.run(req).await
 }
 
 async fn local_runner_loop(state: Arc<HubState>) {
@@ -1390,6 +1623,92 @@ async fn local_runner_loop(state: Arc<HubState>) {
     }
 }
 
+async fn sweep_stale_workers_and_jobs(state: &Arc<HubState>) {
+    let mut offline_changed = false;
+    let mut stale_workers: Vec<String> = Vec::new();
+    {
+        let mut workers = state.workers.lock().await;
+        for w in workers.values_mut() {
+            let elapsed = w.last_seen_mono.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+            let alive = elapsed < Duration::from_secs(WORKER_OFFLINE_SECS);
+            if w.online != alive {
+                w.online = alive;
+                if !alive {
+                    w.status = "offline".into();
+                }
+                offline_changed = true;
+            }
+            if elapsed >= Duration::from_secs(WORKER_STALE_JOB_SECS) {
+                stale_workers.push(w.id.clone());
+            }
+        }
+    }
+
+    let mut failed_jobs: Vec<String> = Vec::new();
+    if !stale_workers.is_empty() {
+        let mut jobs = state.jobs.lock().await;
+        let now = Utc::now();
+        for j in jobs.iter_mut() {
+            if j.status == JobStatus::Running
+                && j.runner != "local"
+                && j.worker_id.as_ref().is_some_and(|wid| stale_workers.contains(wid))
+            {
+                let wid = j.worker_id.clone().unwrap_or_else(|| "unknown".into());
+                j.status = JobStatus::Failed;
+                j.finished_at = Some(now);
+                j.duration_secs = j.started_at.map(|s| (now - s).num_milliseconds() as f64 / 1000.0);
+                j.summary = format!("Failed: worker {wid} disconnected");
+                failed_jobs.push(j.id.clone());
+            }
+        }
+    }
+
+    if !failed_jobs.is_empty() {
+        state.save_jobs().await;
+        for jid in failed_jobs {
+            state.emit(SseEvent::JobChanged { job_id: jid, status: JobStatus::Failed });
+        }
+        offline_changed = true;
+    }
+    if offline_changed {
+        state.emit(SseEvent::StateUpdated);
+    }
+}
+
+fn build_router(state: Arc<HubState>) -> Router {
+    let web_preview_dir = state.data_dir.join("web-preview");
+    let protected_web_preview = Router::new()
+        .nest_service("/web-preview", ServeDir::new(web_preview_dir))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth_middleware));
+
+    Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/state", get(api_state))
+        .route("/api/events", get(api_events))
+        .route("/api/jobs", post(api_create_job))
+        .route("/api/matrix/run", post(api_matrix_run))
+        .route("/api/jobs/{id}/cancel", post(api_cancel_job))
+        .route("/api/jobs/{id}/log", get(api_job_log))
+        .route("/api/artifacts/{name}", get(api_artifact_download))
+        .route("/api/screenshots/{name}", get(api_screenshot_view))
+        .route("/api/worker/heartbeat", post(api_worker_heartbeat))
+        .route("/api/worker/poll", get(api_worker_poll))
+        .route("/api/worker/jobs/{id}/log", post(api_worker_log))
+        .route("/api/worker/jobs/{id}/complete", post(api_worker_complete))
+        .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
+        .route("/api/worker/jobs/{id}/metrics", post(api_worker_metrics))
+        .route("/api/client/logs", post(api_client_logs_ingest).get(api_client_logs_query))
+        .route("/api/source/repo.tar.gz", get(api_source_tarball))
+        .route("/setup/mac-worker.py", get(setup_mac_worker_py))
+        .route("/setup/install-mac.sh", get(setup_install_mac_sh))
+        .route("/setup/win-worker.ps1", get(setup_win_worker_ps1))
+        .merge(protected_web_preview)
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let cfg = load_config(None);
@@ -1400,7 +1719,7 @@ async fn main() {
     let bind = std::env::var("PLAYDESK_HUB_BIND")
         .ok()
         .or(cfg.hub.bind)
-        .unwrap_or_else(|| "0.0.0.0:8080".into());
+        .unwrap_or_else(|| "127.0.0.1:8080".into());
     let port: u16 = bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let data_dir = std::env::var("PLAYDESK_HUB_DATA")
         .ok()
@@ -1425,6 +1744,7 @@ async fn main() {
     let _ = std::fs::create_dir_all(&scripts_dir);
 
     let token = load_or_create_token(&data_dir);
+    let session_token = derive_session_token(&token);
     let jobs = load_jobs(&data_dir);
     let initial_local = collect_local_telemetry(&repo_dir, &data_dir).await;
     let (tx, _) = broadcast::channel(512);
@@ -1436,6 +1756,7 @@ async fn main() {
         repo_dir,
         scripts_dir,
         token,
+        session_token,
         port,
         jobs: Mutex::new(jobs),
         workers: Mutex::new(HashMap::new()),
@@ -1453,23 +1774,7 @@ async fn main() {
             loop {
                 let loc = collect_local_telemetry(&st.repo_dir, &st.data_dir).await;
                 *st.local.lock().await = loc;
-                let mut offline_changed = false;
-                {
-                    let mut workers = st.workers.lock().await;
-                    for w in workers.values_mut() {
-                        let alive = w.last_seen_mono.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
-                        if w.online != alive {
-                            w.online = alive;
-                            if !alive {
-                                w.status = "offline".into();
-                            }
-                            offline_changed = true;
-                        }
-                    }
-                }
-                if offline_changed {
-                    st.emit(SseEvent::StateUpdated);
-                }
+                sweep_stale_workers_and_jobs(&st).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
@@ -1482,34 +1787,12 @@ async fn main() {
         });
     }
 
-    let web_preview_dir = data_dir.join("web-preview");
-    let app = Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
-        .route("/api/state", get(api_state))
-        .route("/api/events", get(api_events))
-        .route("/api/jobs", post(api_create_job))
-        .route("/api/matrix/run", post(api_matrix_run))
-        .route("/api/jobs/{id}/cancel", post(api_cancel_job))
-        .route("/api/jobs/{id}/log", get(api_job_log))
-        .route("/api/artifacts/{name}", get(api_artifact_download))
-        .route("/api/screenshots/{name}", get(api_screenshot_view))
-        .route("/api/worker/heartbeat", post(api_worker_heartbeat))
-        .route("/api/worker/poll", get(api_worker_poll))
-        .route("/api/worker/jobs/{id}/log", post(api_worker_log))
-        .route("/api/worker/jobs/{id}/complete", post(api_worker_complete))
-        .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
-        .route("/api/worker/jobs/{id}/metrics", post(api_worker_metrics))
-        .route("/api/client/logs", post(api_client_logs_ingest).get(api_client_logs_query))
-        .route("/api/source/repo.tar.gz", get(api_source_tarball))
-        .route("/setup/mac-worker.py", get(setup_mac_worker_py))
-        .route("/setup/install-mac.sh", get(setup_install_mac_sh))
-        .route("/setup/win-worker.ps1", get(setup_win_worker_ps1))
-        .nest_service("/web-preview", ServeDir::new(web_preview_dir))
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
-        .with_state(state);
-
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind playdesk-hub");
-    println!("playdesk-hub listening on http://{bind}");
+    println!(
+        "playdesk-hub listening on http://{bind} (auth token: {})",
+        data_dir.join("token.txt").display()
+    );
     axum::serve(listener, app).await.expect("serve playdesk-hub");
 }
 
@@ -1543,5 +1826,177 @@ mod tests {
         assert!(!cfg.targets.is_empty());
         assert!(cfg.targets.iter().any(|t| t.id == "macos" && t.runner == "macos"));
         assert!(cfg.targets.iter().any(|t| t.id == "windows" && t.runner == "windows"));
+    }
+
+    #[test]
+    fn safe_id_and_child_path_block_traversal() {
+        assert!(is_safe_id("job-20261216-010203-ab12"));
+        assert!(!is_safe_id(""));
+        assert!(!is_safe_id("../../scripts"));
+        assert!(!is_safe_id("job/../../scripts/build-linux.sh"));
+        assert!(!is_safe_id("job..1"));
+        assert!(safe_child_path(FsPath::new("/tmp/a"), "job-1-app.dmg").is_some());
+        assert!(safe_child_path(FsPath::new("/tmp/a"), "../build-linux.sh").is_none());
+        assert!(safe_child_path(FsPath::new("/tmp/a"), "sub/file.bin").is_none());
+        assert!(is_safe_hub_url("http://192.168.10.100:8080"));
+        assert!(!is_safe_hub_url("http://evil/$(whoami)"));
+        assert!(!is_safe_hub_url("http://evil/a';rm -rf /"));
+    }
+
+    #[test]
+    fn origin_check_blocks_cross_origin_csrf() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        // No Origin header (CLI / curl) -> allowed
+        assert!(check_origin(&h));
+        // Same-origin browser request -> allowed
+        h.insert(header::ORIGIN, "http://127.0.0.1:8080".parse().unwrap());
+        assert!(check_origin(&h));
+        // Cross-origin malicious page -> blocked
+        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!check_origin(&h));
+        // Cross-site Sec-Fetch-Site -> blocked
+        let mut h2 = HeaderMap::new();
+        h2.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!check_origin(&h2));
+    }
+
+    fn make_test_state(data_dir: PathBuf, token: &str) -> Arc<HubState> {
+        for d in ["logs", "artifacts", "screenshots", "web-preview", "client-logs"] {
+            let _ = std::fs::create_dir_all(data_dir.join(d));
+        }
+        let (tx, _) = broadcast::channel(64);
+        Arc::new(HubState {
+            project_name: "test-app".into(),
+            targets: default_targets(),
+            data_dir: data_dir.clone(),
+            repo_dir: data_dir.clone(),
+            scripts_dir: data_dir.join("scripts"),
+            token: token.into(),
+            session_token: derive_session_token(token),
+            port: 8080,
+            jobs: Mutex::new(Vec::new()),
+            workers: Mutex::new(HashMap::new()),
+            client_logs: Mutex::new(VecDeque::new()),
+            local: Mutex::new(LocalTelemetry::default()),
+            cancelled: Mutex::new(HashMap::new()),
+            tx,
+            worker_notify: Notify::new(),
+            local_notify: Notify::new(),
+        })
+    }
+
+    async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn hub_blocks_unauthenticated_access_token_leak_and_traversal_rce() {
+        let tmp = std::env::temp_dir().join(format!("playdesk-hub-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let secret = "super-secret-hub-token-0123456789abcdef";
+        let state = make_test_state(tmp.clone(), secret);
+        let app = build_router(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Unauthenticated /api/state -> 401 and never leaks token
+        let r = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+        assert!(!r.contains(secret));
+
+        // 2. Unauthenticated POST /api/jobs, POST /api/matrix/run, GET /api/client/logs -> 401
+        let r_jobs = raw_http(addr, &format!("POST /api/jobs HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"target\":\"linux\"}}")).await;
+        assert!(r_jobs.starts_with("HTTP/1.1 401"), "{r_jobs}");
+        let r_logs = raw_http(addr, &format!("GET /api/client/logs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_logs.starts_with("HTTP/1.1 401"), "{r_logs}");
+
+        // 3. Authenticated /api/state -> 200 and STILL never contains the secret token
+        let r_ok = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "{r_ok}");
+        assert!(!r_ok.contains(secret), "token must never appear in /api/state: {r_ok}");
+
+        // 4. Cross-origin CSRF on POST /api/matrix/run -> 403 even with valid auth
+        let r_csrf = raw_http(addr, &format!("POST /api/matrix/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_csrf.starts_with("HTTP/1.1 403"), "{r_csrf}");
+
+        // 5. Path traversal upload attempt (`..%2F..%2Fscripts`) -> 400 and never writes outside artifacts/
+        let _ = std::fs::create_dir_all(tmp.join("scripts"));
+        let r_trav = raw_http(
+            addr,
+            &format!("POST /api/worker/jobs/..%2F..%2Fscripts/artifact?name=build-linux.sh HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nContent-Length: 4\r\nConnection: close\r\n\r\npwn!"),
+        ).await;
+        assert!(r_trav.starts_with("HTTP/1.1 400"), "{r_trav}");
+        assert!(!tmp.join("scripts/build-linux.sh").exists());
+
+        // 6. Login sets HttpOnly SameSite=Strict session cookie that authenticates /api/state
+        let login_body = format!("{{\"token\":\"{secret}\"}}");
+        let r_login = raw_http(
+            addr,
+            &format!("POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}", login_body.len()),
+        ).await;
+        assert!(r_login.starts_with("HTTP/1.1 200"), "{r_login}");
+        assert!(r_login.contains("HttpOnly") && r_login.contains("SameSite=Strict"), "{r_login}");
+        let cookie_line = r_login.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap();
+        let cookie_val = cookie_line.split(':').nth(1).unwrap().trim().split(';').next().unwrap();
+        let r_cookie = raw_http(addr, &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_cookie.starts_with("HTTP/1.1 200"), "{r_cookie}");
+
+        // 7. Disconnected worker sweeper fails orphaned Running jobs
+        {
+            let mut workers = state.workers.lock().await;
+            workers.insert("mac-1".into(), WorkerRecord {
+                id: "mac-1".into(),
+                name: "Mac".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                hostname: "mac".into(),
+                capabilities: vec!["macos".into()],
+                status: "busy".into(),
+                current_job: Some("job-orphan-1".into()),
+                last_seen: Utc::now(),
+                last_seen_mono: Some(Instant::now() - Duration::from_secs(120)),
+                online: true,
+                telemetry: WorkerTelemetry::default(),
+            });
+            let mut jobs = state.jobs.lock().await;
+            jobs.push(Job {
+                id: "job-orphan-1".into(),
+                target: "macos".into(),
+                title: "macOS".into(),
+                runner: "macos".into(),
+                status: JobStatus::Running,
+                worker_id: Some("mac-1".into()),
+                commit: "abc".into(),
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                finished_at: None,
+                duration_secs: None,
+                exit_code: None,
+                summary: "Running...".into(),
+                logs: vec![],
+                artifacts: vec![],
+                screenshots: vec![],
+                metrics: None,
+            });
+        }
+        sweep_stale_workers_and_jobs(&state).await;
+        {
+            let jobs = state.jobs.lock().await;
+            assert_eq!(jobs[0].status, JobStatus::Failed);
+            assert!(jobs[0].summary.contains("disconnected"));
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

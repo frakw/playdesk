@@ -256,6 +256,7 @@
         <svg class="icon" viewBox="0 0 24 24"><path d="M7 17L17 7M9 7h8v8"/></svg>
       </a>
       <button class="btn primary" onclick="openWorkerModal()">Pair Worker</button>
+      <button class="btn" id="logout-btn" style="display:none" onclick="logoutHub()">Sign Out</button>
     </div>
   </header>
 
@@ -326,6 +327,10 @@
       <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Hub Endpoint</div>
       <div id="all-urls" style="display:flex;gap:6px;flex-wrap:wrap"></div>
     </div>
+    <div style="margin-bottom:14px">
+      <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Worker Token (client-side only; never sent by /api/state)</div>
+      <input id="pair-token-input" type="password" placeholder="Paste token from <data_dir>/token.txt to fill commands" oninput="setPairingToken(this.value)" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:#050507;color:var(--text);font-family:var(--mono);font-size:12px">
+    </div>
 
     <div style="font-size:12px;font-weight:600;margin-top:12px">macOS — Foreground Session</div>
     <div class="codebox" id="mac-cmd-fg"></div>
@@ -341,11 +346,27 @@
   </div>
 </div>
 
+<div class="modal-bg" id="auth-modal">
+  <div class="modal" style="max-width:440px">
+    <h3 style="margin:0 0 8px;font-size:15px;font-weight:600">Sign in to playdesk-hub</h3>
+    <p style="font-size:13px;color:var(--muted);margin:0 0 14px">
+      Enter the Hub Bearer token from <code style="font-family:var(--mono)">&lt;data_dir&gt;/token.txt</code>. Authentication sets an HttpOnly SameSite=Strict session cookie.
+    </p>
+    <form onsubmit="submitLogin(event)">
+      <input id="login-token" type="password" autocomplete="current-password" required placeholder="Paste Hub token..." style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border-strong);background:#050507;color:var(--text);font-family:var(--mono);font-size:12px;margin-bottom:10px">
+      <div id="login-error" style="display:none;color:var(--err);font-size:12px;margin-bottom:10px"></div>
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center">Sign In</button>
+    </form>
+  </div>
+</div>
+
 <script>
 let STATE = null;
 let ACTIVE_JOB_ID = null;
 let ACTIVE_TAB = 'artifacts';
 let SELECTED_HUB_URL = null;
+let SESSION_TOKEN = '';
+let SSE_SOURCE = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -383,14 +404,72 @@ function osIcon(os) {
   return '<svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>';
 }
 
+function showAuthModal(msg) {
+  document.getElementById('auth-modal').classList.add('open');
+  document.getElementById('logout-btn').style.display = 'none';
+  document.getElementById('sse-dot').className = 'dot err';
+  document.getElementById('sse-label').textContent = 'Auth required';
+  const errEl = document.getElementById('login-error');
+  if (msg) {
+    errEl.textContent = msg;
+    errEl.style.display = 'block';
+  } else {
+    errEl.style.display = 'none';
+  }
+  if (SSE_SOURCE) {
+    SSE_SOURCE.close();
+    SSE_SOURCE = null;
+  }
+  setTimeout(() => document.getElementById('login-token')?.focus(), 50);
+}
+
+async function submitLogin(ev) {
+  ev.preventDefault();
+  const input = document.getElementById('login-token');
+  const tok = (input.value || '').trim();
+  if (!tok) return;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: tok }),
+  });
+  if (!r.ok) {
+    showAuthModal('Invalid token. Check <data_dir>/token.txt on the Hub host.');
+    return;
+  }
+  SESSION_TOKEN = tok;
+  const pairInput = document.getElementById('pair-token-input');
+  if (pairInput) pairInput.value = tok;
+  input.value = '';
+  document.getElementById('auth-modal').classList.remove('open');
+  document.getElementById('logout-btn').style.display = 'inline-flex';
+  await fetchState();
+  connectSse();
+}
+
+async function logoutHub() {
+  await fetch('/api/auth/logout', { method: 'POST' });
+  SESSION_TOKEN = '';
+  STATE = null;
+  showAuthModal('');
+}
+
 async function fetchState() {
   const r = await fetch('/api/state');
+  if (r.status === 401) {
+    showAuthModal('');
+    return;
+  }
+  if (!r.ok) return;
+  document.getElementById('auth-modal').classList.remove('open');
+  document.getElementById('logout-btn').style.display = 'inline-flex';
   STATE = await r.json();
   if (!ACTIVE_JOB_ID && STATE.jobs.length > 0) {
     ACTIVE_JOB_ID = STATE.jobs[0].id;
     loadFullLog(ACTIVE_JOB_ID);
   }
   renderAll();
+  if (!SSE_SOURCE) connectSse();
 }
 
 function renderAll() {
@@ -614,10 +693,15 @@ function renderAll() {
   renderPairingCommands();
 }
 
+function setPairingToken(v) {
+  SESSION_TOKEN = (v || '').trim();
+  renderPairingCommands();
+}
+
 function renderPairingCommands() {
   if (!STATE) return;
   const u = SELECTED_HUB_URL || STATE.setup.preferred_url;
-  const tok = STATE.setup.token;
+  const tok = SESSION_TOKEN || '<YOUR_HUB_TOKEN>';
   document.getElementById('mac-cmd-fg').textContent =
     `curl -fsSL "${u}/setup/install-mac.sh?token=${tok}&url=${encodeURIComponent(u)}" | bash`;
   document.getElementById('mac-cmd-bg').textContent =
@@ -723,7 +807,11 @@ function copyText(id, btn) {
 }
 
 function connectSse() {
+  if (SSE_SOURCE) {
+    SSE_SOURCE.close();
+  }
   const es = new EventSource('/api/events');
+  SSE_SOURCE = es;
   es.onopen = () => {
     document.getElementById('sse-dot').className = 'dot ok';
     document.getElementById('sse-label').textContent = 'Connected';
@@ -750,8 +838,7 @@ function connectSse() {
 }
 
 fetchState();
-connectSse();
-setInterval(fetchState, 15000);
+setInterval(() => { if (STATE) fetchState(); }, 15000);
 </script>
 </body>
 </html>

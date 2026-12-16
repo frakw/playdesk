@@ -229,67 +229,63 @@
 
   <section id="benchmarks">
     <div class="sec-head">
-      <h2 data-i18n="bench_title">Measured Real-World Benchmarks</h2>
-      <p data-i18n="bench_sub">Actual numbers measured on our Linux &amp; Windows test hosts — comparing Playdesk text-first loops against screenshot-based VLM computer-use.</p>
+      <h2 data-i18n="bench_title">Reproducible Capture &amp; Payload Benchmarks</h2>
+      <p data-i18n="bench_sub">Capture-only timings (excluding LLM/VLM inference) measured on compact demo windows — reproduce locally with ./bench/run.sh. Real apps scale with UI node count.</p>
     </div>
 
     <div class="stat-row">
-      <div class="stat"><div class="num">5.0 ms</div><div class="lbl" data-i18n="stat_probe">In-App Probe Roundtrip (median)</div></div>
+      <div class="stat"><div class="num">5.0 ms</div><div class="lbl" data-i18n="stat_probe">In-App Probe Local IPC (median)</div></div>
       <div class="stat"><div class="num">3.7 MB</div><div class="lbl" data-i18n="stat_bin">Single Rust Binary (stripped LTO)</div></div>
-      <div class="stat"><div class="num">~20–30x</div><div class="lbl" data-i18n="stat_tok">Fewer Tokens vs Full-Screen VLM</div></div>
+      <div class="stat"><div class="num">209 B</div><div class="lbl" data-i18n="stat_tok">Demo Tree Payload vs 140 KB PNG</div></div>
       <div class="stat"><div class="num">0</div><div class="lbl" data-i18n="stat_ports">Inbound Ports Opened on Target</div></div>
     </div>
 
     <div class="chart-grid" id="bench-charts">
       <div class="chart-card">
         <div class="chart-title">
-          <span data-i18n="ch_tok_title">LLM Context per Step (Tokens)</span>
-          <span class="chart-badge" data-i18n="ch_tok_badge">~30x smaller</span>
+          <span data-i18n="ch_tok_title">Input Context per Step (Demo Window)</span>
+          <span class="chart-badge" data-i18n="ch_tok_badge">Scales w/ nodes</span>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Playdesk Probe (tree)</span><span class="bar-val">~52 tok</span></div>
+          <div class="bar-meta"><span class="bar-lbl">Playdesk Probe (in-app)</span><span class="bar-val">~52 tok</span></div>
           <div class="bar-track"><div class="bar-fill green" data-w="3.3%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (tree)</span><span class="bar-val">~92 tok</span></div>
+          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (zero-config)</span><span class="bar-val">~92 tok</span></div>
           <div class="bar-track"><div class="bar-fill cyan" data-w="5.8%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Screenshot VLM (1080p)</span><span class="bar-val">~1,600 tok</span></div>
+          <div class="bar-meta"><span class="bar-lbl">1080p Screenshot (VLM tile)</span><span class="bar-val">~1,600 tok</span></div>
           <div class="bar-track"><div class="bar-fill amber" data-w="100%"></div></div>
         </div>
       </div>
 
       <div class="chart-card">
         <div class="chart-title">
-          <span data-i18n="ch_lat_title">Inspection Latency (ms)</span>
-          <span class="chart-badge" data-i18n="ch_lat_badge">450x faster</span>
+          <span data-i18n="ch_lat_title">Local Capture Latency (No LLM Time)</span>
+          <span class="chart-badge" data-i18n="ch_lat_badge">Capture only</span>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Playdesk Probe (median)</span><span class="bar-val">5.5 ms</span></div>
+          <div class="bar-meta"><span class="bar-lbl">Playdesk Probe (in-app IPC)</span><span class="bar-val">5.5 ms</span></div>
           <div class="bar-track"><div class="bar-fill green" data-w="1.8%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (headless)</span><span class="bar-val">558 ms</span></div>
-          <div class="bar-track"><div class="bar-fill cyan" data-w="22.3%"></div></div>
-        </div>
-        <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Screenshot + VLM Inference</span><span class="bar-val">~2,500 ms</span></div>
-          <div class="bar-track"><div class="bar-fill amber" data-w="100%"></div></div>
+          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (headless SSH)</span><span class="bar-val">558 ms</span></div>
+          <div class="bar-track"><div class="bar-fill cyan" data-w="100%"></div></div>
         </div>
       </div>
 
       <div class="chart-card">
         <div class="chart-title">
           <span data-i18n="ch_pay_title">Wire Payload per Step (KB)</span>
-          <span class="chart-badge" data-i18n="ch_pay_badge">380x lighter</span>
+          <span class="chart-badge" data-i18n="ch_pay_badge">Text vs PNG</span>
         </div>
         <div class="bar-row">
           <div class="bar-meta"><span class="bar-lbl">Playdesk Probe (metrics)</span><span class="bar-val">0.12 KB</span></div>
           <div class="bar-track"><div class="bar-fill green" data-w="1.5%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (tree)</span><span class="bar-val">0.37 KB</span></div>
+          <div class="bar-meta"><span class="bar-lbl">Playdesk Win UIA (demo tree)</span><span class="bar-val">0.37 KB</span></div>
           <div class="bar-track"><div class="bar-fill cyan" data-w="2.5%"></div></div>
         </div>
         <div class="bar-row">
@@ -304,45 +300,45 @@
         <thead>
           <tr>
             <th data-i18n="th_metric">Metric / Capability</th>
-            <th>Playdesk (Text-First + Probe)</th>
+            <th>Playdesk (Probe / OS Accessibility)</th>
             <th data-i18n="th_vlm">Screenshot-Based Computer-Use</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td data-i18n="row_tree_lat">Inspect UI state latency</td>
-            <td class="good">5.5 ms median / 7.0 ms p95 (Probe) · 558 ms (Win UIA)</td>
-            <td class="bad">1,500–4,000 ms (PNG capture + VLM roundtrip)</td>
+            <td data-i18n="row_tree_lat">Capture / transport latency (excl. LLM)</td>
+            <td class="good">5.5 ms median (in-app Probe) · ~558 ms (zero-config Win UIA)</td>
+            <td class="bad">~100–400 ms PNG capture (+ VLM vision encoding overhead)</td>
           </tr>
           <tr>
-            <td data-i18n="row_tokens">LLM context per step</td>
-            <td class="good">~52 tokens (209 B Probe) · ~92 tokens (368 B Win UIA)</td>
+            <td data-i18n="row_tokens">Input context per step (demo window)</td>
+            <td class="good">~52 tok (209 B Probe) · ~92 tok (368 B Win UIA; scales w/ nodes)</td>
             <td class="bad">~1,100–2,000+ vision tokens (140 KB–1.2 MB PNG)</td>
           </tr>
           <tr>
             <td data-i18n="row_click">Element targeting</td>
-            <td class="good" data-i18n="val_click_good">Semantic IDs (5.4 ms Probe action / UIA / AT-SPI / ADB)</td>
+            <td class="good" data-i18n="val_click_good">Semantic IDs (UIA / AT-SPI / macOS AX / ADB / Probe)</td>
             <td class="bad" data-i18n="val_click_bad">Pixel coordinate guessing (breaks on DPI / resize)</td>
           </tr>
           <tr>
             <td data-i18n="row_headless">Headless / locked desktop</td>
-            <td class="good" data-i18n="val_head_good">Yes — verified on disconnected Windows, Xvfb &amp; KVM Android</td>
-            <td class="bad" data-i18n="val_head_bad">Fails on disconnected / locked screen (0 B capture)</td>
+            <td class="good" data-i18n="val_head_good">Yes — verified on disconnected Windows, Xvfb+AT-SPI &amp; KVM Android</td>
+            <td class="bad" data-i18n="val_head_bad">Often fails on disconnected / locked screen (0 B capture)</td>
           </tr>
           <tr>
             <td data-i18n="row_perf">Frame timing &amp; GPU metrics</td>
-            <td class="good">5.0 ms median (123 B / ~30 tokens: FPS, p50/p95/p99, dropped)</td>
+            <td class="good">5.0 ms median (123 B: FPS, p50/p95/p99, dropped — via Probe)</td>
             <td class="bad" data-i18n="val_perf_bad">Cannot measure frame times or memory</td>
           </tr>
           <tr>
             <td data-i18n="row_sec">Binary size &amp; network surface</td>
-            <td class="good" data-i18n="val_sec_good">3.7 MB CLI / 2.4 MB Hub · 0 open ports on desktop host</td>
+            <td class="good" data-i18n="val_sec_good">~3.7 MB CLI / ~2.4 MB Hub (127.0.0.1 default, full auth) · 0 host TCP ports</td>
             <td class="bad" data-i18n="val_sec_bad">Heavy runtime stacks + VNC / RDP / HTTP agent ports</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="note" data-i18n="bench_note">Measured with Playdesk v0.1.0 release builds on Linux (x86_64) &amp; Windows (x86_64). Vision token estimate uses standard high-detail image tiling (~1,105–2,000 tokens for 1080p/1280×800).</p>
+    <p class="note" data-i18n="bench_note">Capture timings exclude LLM/VLM inference time. Reproduce probe numbers locally via ./bench/run.sh. Linux native synthetic input/screenshot are Planned; see the Platform Capability Matrix in README.md for per-OS support.</p>
   </section>
 
   <section id="hub">
@@ -382,7 +378,7 @@
     <div class="cards-3">
       <div class="card">
         <h3>playdesk <span class="tag">CLI + MCP</span></h3>
-        <p data-i18n="c1_desc">One static Rust binary driving Windows UIA, Linux AT-SPI + X11, macOS Accessibility, and native Android (--adb). Runs as a stdio MCP server for Claude, Cursor, and Antigravity.</p>
+        <p data-i18n="c1_desc">One static Rust binary driving Windows UIA, Linux AT-SPI, macOS Accessibility, and native Android (--adb). Runs as a stdio MCP server for Claude, Cursor, and Antigravity.</p>
       </div>
       <div class="card">
         <h3>playdesk-probe <span class="tag">In-App Crate</span></h3>
@@ -522,9 +518,9 @@ showTab(0);
 const I18N = {
   zh: {
     nav_bench: '實測對比', nav_hub: '中控台', nav_arch: '核心架構', nav_qs: '快速上手',
-    ch_tok_title: '每步消耗 LLM Context（Tokens）', ch_tok_badge: '省約 30 倍',
-    ch_lat_title: '介面狀態讀取延遲（ms）', ch_lat_badge: '快達 450 倍',
-    ch_pay_title: '每步傳輸資料量（KB）', ch_pay_badge: '輕 380 倍',
+    ch_tok_title: '每步輸入給 LLM 的大小（示範視窗）', ch_tok_badge: '隨節點數縮放',
+    ch_lat_title: '純本機擷取延遲（不含模型推論）', ch_lat_badge: '僅計擷取',
+    ch_pay_title: '每步傳輸資料量（KB）', ch_pay_badge: '文字 vs 截圖',
     hub_title: '內建 6 平台建置與對比中控台（playdesk-hub）',
     hub_sub: '單一 2.4 MB Rust 執行檔統一排程 Linux、Windows、macOS、Android、iOS 與 Web 建置——內建 SSE 即時日誌、反向連線遠端 Worker 與並排 FPS／截圖對比。',
     hp1_t: '反向連線遠端建置機', hp1_d: '一行指令將 MacBook 或 Windows 電腦接入中控機；Worker 主動對外連線並以 Bearer Token 與嚴格任務白名單防護，免開任何防火牆埠。',
@@ -533,19 +529,19 @@ const I18N = {
     hero_title: '給原生 App 用的 Playwright — 走純 SSH 與 ADB',
     hero_lead: '讓 AI 代理透過結構化無障礙樹、即時 FPS / GPU 探針與 6 平台建置實驗室，統一驅動並驗證 Windows、Linux、macOS、Android、iOS 與 Web 應用——文字優先，不再盲猜截圖座標。',
     cta_dl: '下載 v0.1.0 執行檔', cta_qs: '快速上手',
-    bench_title: '真實環境實測數據對比',
-    bench_sub: '直接量測自我們的 Linux 與 Windows 實機——比較 Playdesk 文字優先迴圈與傳統截圖式 VLM Computer-Use。',
-    stat_probe: 'App 內嵌探針查詢延遲（中位數）', stat_bin: '單一靜態 Rust 執行檔（LTO）',
-    stat_tok: '每步比全螢幕截圖更省 Token', stat_ports: '目標桌面主機需開啟的網路埠',
+    bench_title: '可重現擷取與傳輸基準量測',
+    bench_sub: '僅計算本機擷取與傳輸耗時（不含 LLM/VLM 推論時間），量測自小型示範視窗，可執行 ./bench/run.sh 重現。',
+    stat_probe: '內嵌探針本機 IPC 延遲（中位數）', stat_bin: '單一靜態 Rust 執行檔（LTO）',
+    stat_tok: '示範樹資料量 vs 140 KB 截圖', stat_ports: '目標桌面主機需開啟的網路埠',
     th_metric: '比較項目', th_vlm: '傳統截圖式 Computer-Use',
-    row_tree_lat: '讀取介面狀態延遲', row_tokens: '每步消耗 LLM Token',
+    row_tree_lat: '擷取／傳輸延遲（不含模型）', row_tokens: '單步輸入資料量（示範視窗）',
     row_click: '元件定位方式', val_click_good: '語意節點 ID（UIA / AT-SPI / AX / uiautomator）', val_click_bad: '猜測像素座標（易受 DPI / 視窗縮放影響）',
     row_headless: '無頭 / 鎖定螢幕執行', val_head_good: '完全支援（UIA Invoke、Xvfb、KVM Android）', val_head_bad: '必須佔用可見桌面與實體游標',
     row_perf: '幀率與 GPU 資源量測', val_perf_bad: '無法從截圖量測真實幀時間與記憶體',
     row_sec: '網路暴露面', val_sec_good: '本機 per-user pipe + Token，複用現有 SSH', val_sec_bad: '常需額外開 VNC / RDP / HTTP 服務埠',
-    bench_note: '數據由 Playdesk v0.1.0 Release 實機量測於 Linux (x86_64) 與 Windows (x86_64)。視覺 Token 依主流模型高解析度圖塊計費推估（1080p/1280×800 約 1,105–2,000 tokens）。',
+    bench_note: '延遲僅計擷取／傳輸耗時（不含 LLM 推論時間），可執行 ./bench/run.sh 本機重現；Linux 原生合成輸入與截圖規劃中，詳見 README 平台能力表。',
     feat_title: '三個緊密協作的核心模組', feat_sub: '可單獨使用輕量 CLI/MCP、在自繪 GPU App 嵌入探針，或架設完整的 6 平台建置與對比控制台。',
-    c1_desc: '單一 Rust 執行檔統一驅動 Windows UIA、Linux AT-SPI + X11、macOS Accessibility 與原生 Android（--adb），內建標準 stdio MCP Server。',
+    c1_desc: '單一 Rust 執行檔統一驅動 Windows UIA、Linux AT-SPI、macOS Accessibility 與原生 Android（--adb），內建標準 stdio MCP Server。',
     c2_desc: '專為 GPUI、egui、Skia 等自繪 GPU 框架打造，即時回報 FPS、p50/p95/p99 幀耗時、掉幀數、自訂語意節點與具名動作。',
     c3_desc: 'TOML 設定驅動的 Rust (axum) 網頁控制台，內建 SSE 即時日誌、反向連線 macOS/Windows Worker、一鍵全平台建置與並排截圖／FPS 對比。',
     qs_title: '60 秒快速上手', qs_sub: '免裝額外執行環境，免在桌面或筆電開任何防火牆埠。'

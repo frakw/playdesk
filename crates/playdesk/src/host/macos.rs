@@ -15,11 +15,19 @@ use std::time::{Duration, Instant};
 
 pub struct Mac {
     nodes: HashMap<u32, Node>,
+    node_paths: HashMap<u32, Vec<usize>>,
+    tree_pid: Option<u32>,
+    tree_window_index: Option<usize>,
 }
 
 impl Mac {
     pub fn new() -> Result<Self> {
-        Ok(Self { nodes: HashMap::new() })
+        Ok(Self {
+            nodes: HashMap::new(),
+            node_paths: HashMap::new(),
+            tree_pid: None,
+            tree_window_index: None,
+        })
     }
 
     fn run_jxa(script: &str) -> Result<String> {
@@ -73,39 +81,51 @@ const maxDepth = {max_depth};
 const maxNodes = {max_nodes};
 let targetWin = null;
 let targetPid = null;
+let targetWinIdx = null;
 for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
   let ppid = 0; try {{ ppid = p.unixId(); }} catch (e) {{}}
   if (wantPid !== null && ppid !== wantPid) continue;
   let wins = []; try {{ wins = p.windows(); }} catch (e) {{}}
-  for (const w of wins) {{
+  for (let wi = 0; wi < wins.length; wi++) {{
+    const w = wins[wi];
     let title = ""; try {{ title = String(w.name() || ""); }} catch (e) {{}}
     if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
-      targetWin = w; targetPid = ppid; break;
+      targetWin = w; targetPid = ppid; targetWinIdx = wi; break;
     }}
   }}
   if (targetWin) break;
 }}
-if (!targetWin) {{ JSON.stringify({{ nodes: [], truncated: false }}); }}
+if (!targetWin) {{ JSON.stringify({{ nodes: [], paths: {{}}, pid: null, win_idx: null, truncated: false }}); }}
 else {{
   const out = [];
+  const paths = {{}};
   let nextId = 1;
   let truncated = false;
-  function walk(el, depth) {{
+  function walk(el, depth, path) {{
     if (out.length >= maxNodes) {{ truncated = true; return; }}
-    let role = "element", name = "", val = null, pos = [0, 0], sz = [0, 0];
+    let role = "element", name = "", val = null, pos = [0, 0], sz = [0, 0], actions = [];
     try {{ role = String(el.role() || "element").replace(/^AX/, "").toLowerCase(); }} catch (e) {{}}
     try {{ name = String(el.title() || el.description() || el.name() || ""); }} catch (e) {{}}
     try {{ const v = el.value(); if (v !== null && v !== undefined && String(v).length < 200) val = String(v); }} catch (e) {{}}
     try {{ pos = el.position(); sz = el.size(); }} catch (e) {{}}
-    out.push({{ id: nextId++, depth, role, name, value: val, automation_id: "", rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: depth === 0 ? targetPid : null }});
+    try {{
+      const actNames = el.actions.name();
+      if (actNames && actNames.includes("AXPress")) actions.push("invoke");
+    }} catch (e) {{}}
+    if (role.includes("textfield") || role.includes("textarea") || role.includes("combobox") || role.includes("searchfield")) {{
+      actions.push("set_value");
+    }}
+    const curId = nextId++;
+    paths[String(curId)] = path;
+    out.push({{ id: curId, depth, role, name, value: val, automation_id: "", rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions, pid: depth === 0 ? targetPid : null }});
     if (depth < maxDepth) {{
       let kids = [];
       try {{ kids = el.uiElements(); }} catch (e) {{}}
-      for (const k of kids) walk(k, depth + 1);
+      for (let i = 0; i < kids.length; i++) walk(kids[i], depth + 1, path.concat([i]));
     }}
   }}
-  walk(targetWin, 0);
-  JSON.stringify({{ nodes: out, truncated }});
+  walk(targetWin, 0, []);
+  JSON.stringify({{ nodes: out, paths, pid: targetPid, win_idx: targetWinIdx, truncated }});
 }}
 "#
         );
@@ -113,12 +133,81 @@ else {{
         let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "truncated": false }));
         let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
         let truncated = v["truncated"].as_bool().unwrap_or(false);
+        self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
+        self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
         self.nodes.clear();
+        self.node_paths.clear();
         for n in &nodes {
             self.nodes.insert(n.id, n.clone());
         }
+        if let Some(obj) = v["paths"].as_object() {
+            for (k, arr) in obj {
+                if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
+                    self.node_paths.insert(id, path);
+                }
+            }
+        }
         Ok((nodes, truncated))
     }
+
+    fn resolve_cg_window_id(&self, window: Option<&str>, pid: Option<u32>) -> Option<u32> {
+        let win_filter = serde_json::to_string(&window.unwrap_or("")).ok()?;
+        let pid_filter = pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        let script = format!(
+            r#"
+ObjC.import('CoreGraphics');
+const wantTitle = {win_filter}.toLowerCase();
+const wantPid = {pid_filter};
+const list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID)) || [];
+let found = null;
+for (const w of list) {{
+  if ((w.kCGWindowLayer || 0) !== 0) continue;
+  const wpid = w.kCGWindowOwnerPID || 0;
+  if (wantPid !== null && wpid !== wantPid) continue;
+  const title = String(w.kCGWindowName || w.kCGWindowOwnerName || "");
+  if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
+    found = w.kCGWindowNumber;
+    break;
+  }}
+}}
+found === null ? "" : String(found);
+"#
+        );
+        Self::run_jxa(&script).ok().and_then(|s| s.trim().parse::<u32>().ok())
+    }
+
+    fn perform_ax_on_node(&self, id: u32, action_js: &str) -> Result<String> {
+        let pid = self.tree_pid.context("no window selected; run `tree` first")?;
+        let win_idx = self.tree_window_index.context("no window selected; run `tree` first")?;
+        let path = self.node_paths.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
+        let path_json = serde_json::to_string(path)?;
+        let script = format!(
+            r#"
+const se = Application("System Events");
+const procs = se.applicationProcesses.whose({{ unixId: {pid} }})();
+if (!procs.length) throw new Error("target process no longer running");
+const wins = procs[0].windows();
+if ({win_idx} >= wins.length) throw new Error("target window no longer open");
+let el = wins[{win_idx}];
+for (const idx of {path_json}) {{
+  const kids = el.uiElements();
+  if (idx >= kids.length) throw new Error("UI element path changed; re-run tree");
+  el = kids[idx];
+}}
+{action_js}
+"#
+        );
+        Self::run_jxa(&script)
+    }
+}
+
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    if png.len() >= 24 && &png[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        return (w, h);
+    }
+    (0, 0)
 }
 
 impl Platform for Mac {
@@ -154,7 +243,37 @@ impl Platform for Mac {
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
-            "click" | "invoke" => {
+            "invoke" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                // Try native AXPress semantic action first; fall back to coordinate click if unavailable.
+                if let Ok(res) = self.perform_ax_on_node(
+                    id,
+                    r#"
+try {
+  el.actions.byName("AXPress").perform();
+  "ax_press";
+} catch (e) {
+  el.click();
+  "ax_click";
+}
+"#,
+                ) {
+                    return Ok(json!({ "ok": format!("invoked #{id} ({res})") }));
+                }
+                let n = self.nodes.get(&id).with_context(|| format!("unknown id {id}; run tree first"))?;
+                let (x, y) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
+                let script = format!(
+                    r#"ObjC.import('CoreGraphics');
+const p = {{x: {x}, y: {y}}};
+const down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p, $.kCGMouseButtonLeft);
+const up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p, $.kCGMouseButtonLeft);
+$.CGEventPost($.kCGHIDEventTap, down);
+$.CGEventPost($.kCGHIDEventTap, up);"#
+                );
+                Self::run_jxa(&script)?;
+                Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
+            }
+            "click" => {
                 let (x, y) = if let Some(id) = p.get("id").and_then(Value::as_u64) {
                     let n = self.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
                     (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2)
@@ -164,7 +283,6 @@ impl Platform for Mac {
                         p.get("y").and_then(Value::as_i64).context("missing id or x/y")? as i32,
                     )
                 };
-                // Click via CoreGraphics CGEvent through Python/osascript or cliclick if available
                 if Command::new("cliclick").arg(format!("c:{x},{y}")).status().is_ok_and(|s| s.success()) {
                     return Ok(json!({ "ok": format!("clicked ({x}, {y})") }));
                 }
@@ -179,9 +297,36 @@ $.CGEventPost($.kCGHIDEventTap, up);"#
                 Self::run_jxa(&script)?;
                 Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
             }
-            "type" | "set_value" => {
-                let text = p.get("value").or_else(|| p.get("text")).and_then(Value::as_str).context("missing text")?;
+            "set_value" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                let text = p.get("value").or_else(|| p.get("text")).and_then(Value::as_str).context("missing value")?;
                 let escaped = serde_json::to_string(text)?;
+                let mode = self.perform_ax_on_node(
+                    id,
+                    &format!(
+                        r#"
+procs[0].frontmost = true;
+try {{ el.focused = true; }} catch (e) {{}}
+try {{
+  el.value = {escaped};
+  "ax_value";
+}} catch (e) {{
+  el.click();
+  se.keystroke("a", {{ using: "command down" }});
+  se.keystroke({escaped});
+  "keystroke_fallback";
+}}
+"#
+                    ),
+                )?;
+                Ok(json!({ "ok": format!("set_value #{id} ({mode})") }))
+            }
+            "type" => {
+                let text = p.get("text").or_else(|| p.get("value")).and_then(Value::as_str).context("missing text")?;
+                let escaped = serde_json::to_string(text)?;
+                if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                    let _ = self.perform_ax_on_node(id as u32, "procs[0].frontmost = true; try { el.focused = true; } catch (e) { el.click(); }");
+                }
                 Self::run_jxa(&format!(r#"Application("System Events").keystroke({escaped});"#))?;
                 Ok(json!({ "ok": "typed" }))
             }
@@ -211,20 +356,28 @@ $.CGEventPost($.kCGHIDEventTap, up);"#
                     && let Some(n) = self.nodes.get(&(id as u32))
                 {
                     cmd.args(["-R", &format!("{},{},{},{}", n.rect[0], n.rect[1], n.rect[2], n.rect[3])]);
+                } else {
+                    let win = p.get("window").and_then(Value::as_str);
+                    let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
+                    if (win.is_some() || pid.is_some())
+                        && let Some(wid) = self.resolve_cg_window_id(win, pid)
+                    {
+                        cmd.args(["-l", &wid.to_string()]);
+                    }
                 }
                 cmd.arg(&out_path);
                 let st = cmd.status().context("run screencapture")?;
                 if !st.success() {
                     bail!("screencapture failed (grant Screen Recording permission in System Settings)");
                 }
+                let png = std::fs::read(&out_path)?;
+                let (width, height) = png_dimensions(&png);
                 if p.get("path").is_some() {
-                    let bytes = std::fs::metadata(&out_path)?.len();
-                    Ok(json!({ "path": out_path, "bytes": bytes }))
+                    Ok(json!({ "path": out_path, "width": width, "height": height, "bytes": png.len() }))
                 } else {
-                    let png = std::fs::read(&out_path)?;
                     let _ = std::fs::remove_file(&out_path);
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-                    Ok(json!({ "png_base64": b64, "width": 0, "height": 0, "bytes": png.len() }))
+                    Ok(json!({ "png_base64": b64, "width": width, "height": height, "bytes": png.len() }))
                 }
             }
             "launch" => {

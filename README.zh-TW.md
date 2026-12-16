@@ -21,35 +21,46 @@
 
 ---
 
-## 實機量測數據對比（Playdesk v0.1.0 Release）
+## 各平台支援能力矩陣（誠實進度表）
 
-於 Linux (`x86_64`) 與無螢幕斷線狀態的 Windows (`x86_64`) 主機以 stripped LTO Release 實測：
+Playdesk 將 **原生系統無障礙驅動**（`playdesk`）、**App 內嵌探針**（`playdesk-probe`）與 **跨平台建置中控台**（`playdesk-hub`）明確分層：
+
+| 平台 | 介面樹與語意操作 | 合成輸入（`click`/`type`/`key`） | 截圖（`shot`） | 效能 / `playdesk-probe` | `playdesk-hub` 建置與驗證 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Windows** | 支援（UI Automation：`invoke`/`toggle`/`select`/`set_value`） | 支援（`SendInput`） | 支援（PrintWindow / GDI） | 支援（PDH/DXGI + Probe） | 支援（遠端 Windows Worker `.exe`） |
+| **Linux** | 支援（AT-SPI，CI 具 Xvfb+GTK3 端對端測試） | 規劃中（XTest / Wayland portal） | 規劃中（可搭 Xvfb / Probe） | 支援（`/proc` + Probe） | 支援（本機 Runner + Docker Xvfb） |
+| **macOS** | 支援（Accessibility JXA：`AXPress`、`AXValue` `set_value`） | 支援（CGEvent / System Events） | 支援（`screencapture -l <視窗ID>`） | 支援（`ps` + Probe） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
+| **Android** | 支援（`uiautomator` XML＋CLI 節點快取持久化） | 支援（`adb input`，已做完整 shell 引號跳脫） | 支援（`adb exec-out screencap -p`） | 支援（`dumpsys meminfo` + Probe） | 支援（本機 APK + KVM 模擬器） |
+| **iOS** | 透過 `playdesk-probe`（App 內嵌） | 透過 `playdesk-probe` 動作 | 由 macOS Worker 擷取模擬器截圖 | 透過 `playdesk-probe` | 支援（macOS Worker：模擬器 + `.ipa`） |
+| **Web (WASM)** | DOM 請用 Playwright；Canvas 可搭 Probe | 請用 Playwright | 由 Hub 託管 `/web-preview/` | 透過 `playdesk-probe` | 支援（WASM 打包 + 預覽託管） |
+
+---
+
+## 可重現基準量測（僅計擷取／傳輸，不含模型推論）
+
+於 Linux（`x86_64`）與無螢幕 Windows（`x86_64`）以 Release 建置實測，可直接在 repo 根目錄執行 **`./bench/run.sh`** 重現本機探針數據：
 
 ```text
-每步消耗 LLM Context (Tokens) — 省約 30 倍
-Playdesk Probe (tree)      █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok
-Playdesk Win UIA (tree)    ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok
-Screenshot VLM (1080p)     ██████████████████████████████ ~1,600 tok
+每步傳給 LLM 的估計資料量（小型示範視窗；真實複雜介面會隨節點數等比增加）
+Playdesk Probe（需內嵌套件）    █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok (209 B)
+Playdesk Win UIA（零侵入）      ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok (368 B)
+1080p PNG 截圖（VLM 視覺圖塊）  ██████████████████████████████ ~1,600 tok (140 KB)
 
-讀取介面延遲 (ms) — 快達 450 倍
-Playdesk Probe (median)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     5.5 ms
-Playdesk Win UIA           ███████░░░░░░░░░░░░░░░░░░░░░░░     558 ms
-Screenshot + VLM           ██████████████████████████████  ~2,500 ms
-
-每步傳輸資料量 (KB) — 輕 380 倍
-Playdesk Probe (metrics)   ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.12 KB
-Playdesk Win UIA (tree)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.37 KB
-Retina PNG Screenshot      ██████████████████████████████   140.0 KB
+純本機擷取／傳輸延遲（ms — 不含 LLM / VLM 推論時間）
+Playdesk Probe（內嵌 IPC）      ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    5.5 ms 中位數
+Playdesk Win UIA（無頭環境）    ██████████████████████████████  558.0 ms 中位數
 ```
 
-| 比較項目 | Playdesk（文字優先 + 內嵌探針） | 傳統截圖式 Computer-Use |
-| :--- | :--- | :--- |
-| **讀取介面狀態延遲** | **5.5 ms** 中位數 / **7.0 ms** p95（Probe）· **558 ms**（Win UIA） | 1,500–4,000 ms（PNG 截圖 + VLM 推論） |
-| **每步消耗 LLM Token** | **~52 tokens**（209 B Probe）· **~92 tokens**（368 B Win UIA） | ~1,100–2,000+ 視覺 tokens（140 KB–1.2 MB PNG） |
-| **操作元件定位** | **5.4 ms** 中位數（32 B / ~8 tokens）· 語意 ID 精準觸發 | 盲猜像素座標（易受 DPI / 視窗縮放影響） |
-| **無頭 / 鎖定桌面執行** | **完全支援**（實測斷線 Windows、Xvfb、KVM Android 皆正常） | 鎖定或斷線桌面截圖為 0 B 直接失效 |
-| **幀率與效能遙測** | **5.0 ms** 中位數（123 B / ~30 tokens：FPS、p50/p95/p99、掉幀） | 無法從截圖取得真實幀時間與記憶體 |
-| **執行檔大小與開埠數** | **3.7 MB** CLI / **2.4 MB** Hub · 桌面主機 **0 個對外網路埠** | 龐大執行環境 ＋ 需開 VNC / RDP / HTTP 埠 |
+| 比較項目 | Playdesk（`playdesk-probe`，需內嵌） | Playdesk（系統 UIA / AT-SPI，免改 App） | 傳統截圖式 VLM Computer-Use |
+| :--- | :--- | :--- | :--- |
+| **純擷取／傳輸延遲** *(不含 LLM 時間)* | **5.5 ms** 中位數 / **7.0 ms** p95 | **~558 ms**（無頭 Windows UIA over SSH） | ~100–400 ms 截圖（另加 VLM 視覺編碼時間） |
+| **單步傳給 LLM 大小** *(小型示範視窗)* | **209 B**（~52 tokens，隨節點數增加） | **368 B**（~92 tokens，隨節點數增加） | **140 KB–1.2 MB** PNG（~1,100–2,000+ 視覺 tokens） |
+| **操作元件定位** | 具名動作與自訂語意 ID | 系統無障礙 ID（`invoke`、`set_value`） | 猜測像素座標（易受 DPI / 視窗縮放影響） |
+| **無頭 / 鎖定桌面執行** | **完全支援** | **支援**（Win UIA、Linux Xvfb+AT-SPI、KVM Android） | 斷線或鎖定桌面常截出 0 B 失敗 |
+| **幀率與效能遙測** | **5.0 ms** 中位數（123 B：FPS、p50/p95/p99、掉幀） | 系統 CPU / 記憶體（`proc`、`gpu`） | 無法從截圖取得真實幀時間與記憶體 |
+| **執行檔大小與網路面** | **~3.7 MB** CLI / **~2.4 MB** Hub · 桌面主機 **0 開埠** | 同執行檔 · 複用現有 SSH | 龐大執行環境 ＋ 需開 VNC / RDP / HTTP 埠 |
+
+> **量測說明**：上方延遲**僅計算擷取與傳輸耗時，不包含 LLM／VLM 推論時間**。Token 數為小型示範視窗下依約 4 bytes/token 推估，真實大型介面會隨控制項數量增加（可用 `--depth` 與 `--max` 控制輸出規模）。視覺 Token 依主流模型 1080p 高解析度圖塊計費推估（約 1,105–2,000 tokens）。
 
 ---
 
@@ -59,7 +70,7 @@ Retina PNG Screenshot      █████████████████�
   <img src="docs/assets/architecture.svg" alt="Playdesk 跨平台系統架構圖：AI 代理、SSH/ADB/Probe、6 大目標系統與實機日誌回傳閉環" width="960">
 </p>
 
-1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`3.7 MB`），整合 Windows UIA、Linux AT-SPI + X11、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
+1. **`crates/playdesk`**：單一靜態 Rust 執行檔（`~3.7 MB`），整合 Windows UIA、Linux AT-SPI（合成輸入／截圖規劃中）、macOS Accessibility、原生 Android（`--adb`）、SSH Bridge 與 stdio MCP Server。
 2. **`crates/playdesk-probe`**：專為 GPUI / egui / Skia 等自繪 GPU 框架打造的內嵌效能與語意探針，即時輸出 `FPS`、`p50/p95/p99`、輸入延遲、自訂語意樹與具名動作。
 3. **`crates/playdesk-hub`**：TOML 設定驅動的 Rust (`axum`) 網頁控制台（`2.4 MB`），提供 SSE 即時日誌、反向連線 macOS / Windows 建置機、一鍵全平台建置與 **Side-by-Side Comparison** 並排對比。
 4. **`lab/`**：無頭 Linux（Xvfb + AT-SPI）容器與 KVM Android 模擬器腳本。
@@ -70,6 +81,7 @@ Retina PNG Screenshot      █████████████████�
 
 `playdesk-hub` 是一個僅 2.4 MB 的 Rust（`axum`）網頁中控伺服器，把一台 Linux 主機加上你自己的 MacBook 與 Windows 電腦串聯成私有全平台建置與驗證實驗室：
 
+- **預設本機綁定與全端點驗證**：預設僅監聽 `127.0.0.1:8080`（區網／VPN 部署時顯式設定 `PLAYDESK_HUB_BIND=0.0.0.0:8080`），所有 API、SSE、日誌、產物下載與預覽端點均要求 Bearer Token 或 `HttpOnly; SameSite=Strict` Session Cookie，且 `/api/state` 絕不回傳 Token，並加上 CSRF Origin 驗證與 `job_id` 路徑穿越防護。
 - **反向連線遠端建置機**：macOS 與 Windows 節點主動對外連線，採用 Bearer Token 與嚴格任務白名單，筆電免開任何防火牆埠。
 - **一鍵全平台建置矩陣**：同步排程 Linux、Windows、macOS（`.dmg`）、Android（`.apk`）、iOS Simulator／`.ipa` 與 Web（WASM），即時 SSE 串流日誌並提供 SHA-256 產物下載。
 - **並排視覺與效能對比**：在同一頁面並排檢視各平台最新截圖、`playdesk-probe` FPS／p95 幀耗時、記憶體佔用與無障礙樹快照。

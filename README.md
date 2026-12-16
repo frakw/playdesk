@@ -21,37 +21,46 @@
 
 ---
 
-## Real-World Benchmarks (Measured on Playdesk v0.1.0)
+## Platform Capability Matrix
 
-Measured directly on our Linux (`x86_64`) and disconnected Windows (`x86_64`) test hosts using stripped LTO release builds:
+Playdesk separates **native OS UI automation** (`playdesk`), **in-app instrumentation** (`playdesk-probe`), and **cross-platform build & verification orchestration** (`playdesk-hub`):
+
+| Platform | UI Tree & Semantic Actions | Synthetic Input (`click`/`type`/`key`) | Screenshot (`shot`) | Metrics / `playdesk-probe` | `playdesk-hub` Build & Verify |
+| --- | --- | --- | --- | --- | --- |
+| **Windows** | Yes (UI Automation: `invoke`, `toggle`, `select`, `set_value`) | Yes (`SendInput`) | Yes (PrintWindow / GDI) | Yes (PDH/DXGI + Probe) | Yes (remote Windows worker `.exe`) |
+| **Linux** | Yes (AT-SPI: `invoke`, `toggle`, `select`, `set_value`, CI E2E verified) | Planned (XTest / Wayland portal) | Planned (or via Xvfb / Probe) | Yes (`/proc` + Probe) | Yes (local runner + Docker Xvfb lab) |
+| **macOS** | Yes (Accessibility JXA: `AXPress`, `AXValue` `set_value`) | Yes (CGEvent / System Events) | Yes (`screencapture -l <win>` / `-R`) | Yes (`ps` + Probe) | Yes (remote macOS worker `.app`/`.dmg`) |
+| **Android** | Yes (`uiautomator` XML + persisted CLI node cache) | Yes (`adb input tap` / shell-quoted `text` / `keyevent`) | Yes (`adb exec-out screencap -p`) | Yes (`dumpsys meminfo` + Probe) | Yes (local APK + KVM emulator) |
+| **iOS** | Via `playdesk-probe` (in-app) | Via `playdesk-probe` actions | Simulator screenshot via Hub worker | Via `playdesk-probe` | Yes (macOS worker: Simulator + `.ipa`) |
+| **Web (WASM)** | Use Playwright for DOM; `playdesk-probe` for canvas | Use Playwright | Preview hosted by Hub | Via `playdesk-probe` | Yes (WASM bundle + `/web-preview/`) |
+
+---
+
+## Reproducible Benchmarks (Capture & Payload Only)
+
+Measured on Linux (`x86_64`) and headless Windows (`x86_64`) using release builds. Reproduce the local probe measurements yourself with **`./bench/run.sh`**:
 
 ```text
-LLM Context per Step (Tokens) — ~30x smaller
-Playdesk Probe (tree)      █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok
-Playdesk Win UIA (tree)    ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok
-Screenshot VLM (1080p)     ██████████████████████████████ ~1,600 tok
+Estimated Input Size per Step (small demo window; real UIs scale with node count)
+Playdesk Probe (tree, in-app)   █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~52 tok (209 B)
+Playdesk Win UIA (zero-config)  ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ~92 tok (368 B)
+1080p PNG Screenshot (VLM tile) ██████████████████████████████ ~1,600 tok (140 KB)
 
-Inspection Latency (ms) — up to 450x faster
-Playdesk Probe (median)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     5.5 ms
-Playdesk Win UIA           ███████░░░░░░░░░░░░░░░░░░░░░░░     558 ms
-Screenshot + VLM           ██████████████████████████████  ~2,500 ms
-
-Wire Payload per Step (KB) — 380x lighter
-Playdesk Probe (metrics)   ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.12 KB
-Playdesk Win UIA (tree)    ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.37 KB
-Retina PNG Screenshot      ██████████████████████████████   140.0 KB
+Local Capture / Transport Latency Only (ms — excludes LLM / VLM inference time)
+Playdesk Probe (in-app IPC)     ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    5.5 ms median
+Playdesk Win UIA (headless)     ██████████████████████████████  558.0 ms median
 ```
 
-| Metric / Capability | Playdesk (Text-First + Probe) | Screenshot-Based Computer-Use |
-| --- | --- | --- |
-| **Inspect UI state latency** | **5.5 ms** median / **7.0 ms** p95 (Probe) · **558 ms** (Win UIA) | 1,500–4,000 ms (PNG capture + VLM roundtrip) |
-| **LLM context per step** | **~52 tokens** (209 B Probe) · **~92 tokens** (368 B Win UIA) | ~1,100–2,000+ vision tokens (140 KB–1.2 MB PNG) |
-| **Action / click execution** | **5.4 ms** median (32 B / ~8 tokens) · semantic IDs | Full screenshot + pixel coordinate guess (breaks on DPI) |
-| **Headless / locked desktop** | **Works** (verified on disconnected Windows, Xvfb, KVM Android) | Fails on disconnected / locked screen (0 B capture) |
-| **Live FPS & frame timing** | **5.0 ms** median (123 B / ~30 tokens: FPS, p50/p95/p99, dropped) | Cannot measure frame times or memory |
-| **Binary size & open ports** | **3.7 MB** CLI / **2.4 MB** Hub · **0 inbound ports** on host | Heavy runtime stacks + VNC/RDP/HTTP ports |
+| Metric / Capability | Playdesk (`playdesk-probe`, requires embedding) | Playdesk (OS UIA / AT-SPI, zero-config) | Screenshot-Based VLM Loop |
+| --- | --- | --- | --- |
+| **Capture / transport latency** *(no LLM time)* | **5.5 ms** median / **7.0 ms** p95 | **~558 ms** (Win UIA over SSH on headless host) | ~100–400 ms PNG capture (+ VLM vision encoding) |
+| **Payload sent to LLM** *(small demo window)* | **209 B** (~52 tokens; scales with nodes) | **368 B** (~92 tokens; scales with nodes) | **140 KB–1.2 MB** PNG (~1,100–2,000+ vision tokens) |
+| **Element targeting** | Named actions & custom semantic IDs | OS accessibility IDs (`invoke`, `set_value`) | Pixel coordinate guessing (breaks on DPI/resize) |
+| **Headless / locked desktop** | **Works** | **Works** (Win UIA, Linux Xvfb + AT-SPI, KVM Android) | Often fails on disconnected/locked desktop (0 B) |
+| **Live FPS & frame timing** | **5.0 ms** median (123 B: FPS, p50/p95/p99, dropped) | CPU/RAM via OS (`proc`, `gpu`) | Cannot measure frame times or memory |
+| **Binary size & attack surface** | **~3.7 MB** CLI / **~2.4 MB** Hub · **0 host TCP ports** | Same binary · local per-user pipe over SSH | Heavy runtime stacks + VNC/RDP/HTTP ports |
 
-> Vision token estimates reflect standard high-detail image tiling (~1,105–2,000 tokens for 1080p / 1280×800 screenshots).
+> **Methodology note**: Capture timings above measure **only** local IPC / UIA inspection time, **not** LLM or VLM model inference time. Token numbers are rough `bytes / 4` estimates on a compact demo window; complex production screens with hundreds of controls produce proportionally larger trees (controllable via `--depth` and `--max`). Vision token estimates follow standard high-detail 1080p image tiling (~1,105–2,000 tokens).
 
 ---
 
@@ -64,10 +73,10 @@ Retina PNG Screenshot      █████████████████�
 ```text
   AI Agent / CLI ──▶ playdesk (CLI / MCP stdio server)
                        ├─ --ssh <host>  ──▶ playdesk bridge ──local pipe──▶ playdesk host
-                       │                                                     ├─ Windows (UI Automation + DXGI/PDH)
-                       │                                                     ├─ Linux   (AT-SPI + X11 shot/input + /proc)
-                       │                                                     └─ macOS   (Accessibility + screencapture)
-                       ├─ --adb         ──▶ Native Android driver (uiautomator + adb input/screencap)
+                       │                                                     ├─ Windows (UI Automation + SendInput + DXGI/PDH)
+                       │                                                     ├─ Linux   (AT-SPI + /proc; synthetic input/shot planned)
+                       │                                                     └─ macOS   (Accessibility AXPress/AXValue + screencapture)
+                       ├─ --adb         ──▶ Native Android driver (uiautomator + shell-quoted adb input + screencap)
                        └─ metrics / app ──▶ playdesk-probe (in-app FPS, p95 frame time, custom UI tree, named actions)
 
   playdesk-hub (Web Control Plane · SSE Dashboard · Side-by-Side Comparison Matrix)
@@ -89,6 +98,7 @@ Retina PNG Screenshot      █████████████████�
 
 `playdesk-hub` is a single 2.4 MB Rust (`axum`) web control plane that turns a Linux box plus your MacBook and Windows PC into a private cross-platform build and verification lab:
 
+- **Authenticated by default**: `playdesk-hub` binds to `127.0.0.1:8080` by default (set `PLAYDESK_HUB_BIND=0.0.0.0:8080` for private LAN/VPN) and protects **all** API, SSE, log, artifact, and preview endpoints with Bearer token or `HttpOnly; SameSite=Strict` session cookies plus CSRF Origin validation.
 - **Reverse-connecting workers**: macOS and Windows nodes connect outward with a per-instance Bearer token and strict target allowlist — zero inbound ports needed on your laptops.
 - **One-click Matrix Run**: build Linux, Windows, macOS (`.dmg`), Android (`.apk`), iOS Simulator / `.ipa`, and Web (WASM) concurrently with live SSE log streaming and SHA-256 artifact registry.
 - **Side-by-Side Comparison**: compare platform screenshots, `playdesk-probe` FPS/p95 metrics, memory usage, and accessibility tree snapshots for each commit.
