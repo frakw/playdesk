@@ -1546,9 +1546,13 @@ async fn api_client_logs_query(
     Json(serde_json::json!({ "entries": entries })).into_response()
 }
 
-async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+async fn api_source_tarball(State(state): State<Arc<HubState>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     if !check_token(&headers, &state.token) {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    let project_tar = format!("{}.tar.gz", sanitize_filename(&state.project_name));
+    if name != "repo.tar.gz" && name != project_tar {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let repo = state.repo_dir.clone();
     let out = Command::new("tar")
@@ -1947,7 +1951,7 @@ fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/worker/jobs/{id}/artifact", post(api_worker_upload))
         .route("/api/worker/jobs/{id}/metrics", post(api_worker_metrics))
         .route("/api/client/logs", post(api_client_logs_ingest).get(api_client_logs_query))
-        .route("/api/source/repo.tar.gz", get(api_source_tarball))
+        .route("/api/source/{name}", get(api_source_tarball))
         .route("/setup/mac-worker.py", get(setup_mac_worker_py))
         .route("/setup/install-mac.sh", get(setup_install_mac_sh))
         .route("/setup/win-worker.ps1", get(setup_win_worker_ps1))
