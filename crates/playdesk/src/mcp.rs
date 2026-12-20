@@ -144,6 +144,18 @@ fn text_result(method: &str, v: &Value) -> String {
     }
 }
 
+/// Adjust MCP arguments before they reach the host. `shot` is advertised as read-only, so the
+/// host's CLI-only `path` option (write the PNG to disk) is removed and the image is always
+/// returned inline.
+fn prepare_args(name: &str, args: &mut Value) {
+    if name == "shot" {
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("path");
+        }
+        args["inline"] = json!(true);
+    }
+}
+
 pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>) -> Result<()> {
     let mut up: Option<Upstream> = None;
     let mut last_tree_gen: Option<u64> = None;
@@ -173,9 +185,7 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                 let name = msg["params"]["name"].as_str().unwrap_or_default().to_string();
                 let mut args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
                 let host_method = name.clone();
-                if name == "shot" {
-                    args["inline"] = json!(true);
-                }
+                prepare_args(&name, &mut args);
                 let uses_id = matches!(
                     name.as_str(),
                     "invoke" | "set_value" | "toggle" | "expand" | "select" | "focus" | "scroll_into_view"
@@ -231,6 +241,21 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), t.len());
+    }
+
+    #[test]
+    fn shot_drops_path_and_forces_inline() {
+        let mut args = serde_json::json!({ "window": "Notepad", "path": "/tmp/x.png" });
+        super::prepare_args("shot", &mut args);
+        assert_eq!(args, serde_json::json!({ "window": "Notepad", "inline": true }));
+
+        let mut empty = serde_json::Value::Null;
+        super::prepare_args("shot", &mut empty);
+        assert_eq!(empty, serde_json::json!({ "inline": true }));
+
+        let mut other = serde_json::json!({ "pid": 1, "path": "kept" });
+        super::prepare_args("proc", &mut other);
+        assert_eq!(other["path"], "kept");
     }
 
     #[test]
