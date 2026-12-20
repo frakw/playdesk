@@ -144,16 +144,21 @@ fn text_result(method: &str, v: &Value) -> String {
     }
 }
 
-/// Adjust MCP arguments before they reach the host. `shot` is advertised as read-only, so the
-/// host's CLI-only `path` option (write the PNG to disk) is removed and the image is always
-/// returned inline.
-fn prepare_args(name: &str, args: &mut Value) {
+/// Validate and adjust MCP `arguments` before they reach the host. Missing or `null` means no
+/// arguments; anything else that is not an object is rejected instead of panicking later.
+/// `shot` is advertised as read-only, so the host's CLI-only `path` option (write the PNG to
+/// disk) is removed and the image is always returned inline.
+fn prepare_args(name: &str, args: Option<&Value>) -> Result<Value, String> {
+    let mut obj = match args {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(o)) => o.clone(),
+        Some(_) => return Err("`arguments` must be a JSON object".into()),
+    };
     if name == "shot" {
-        if let Some(obj) = args.as_object_mut() {
-            obj.remove("path");
-        }
-        args["inline"] = json!(true);
+        obj.remove("path");
+        obj.insert("inline".into(), json!(true));
     }
+    Ok(Value::Object(obj))
 }
 
 pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>) -> Result<()> {
@@ -183,9 +188,16 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
             "tools/list" => Ok(json!({ "tools": tools() })),
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or_default().to_string();
-                let mut args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+                let mut args = match prepare_args(&name, msg["params"].get("arguments")) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let reply = json!({ "content": [{ "type": "text", "text": format!("error: {e}") }], "isError": true });
+                        writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": reply }))?;
+                        out.flush()?;
+                        continue;
+                    }
+                };
                 let host_method = name.clone();
-                prepare_args(&name, &mut args);
                 let uses_id = matches!(
                     name.as_str(),
                     "invoke" | "set_value" | "toggle" | "expand" | "select" | "focus" | "scroll_into_view"
@@ -245,17 +257,24 @@ mod tests {
 
     #[test]
     fn shot_drops_path_and_forces_inline() {
-        let mut args = serde_json::json!({ "window": "Notepad", "path": "/tmp/x.png" });
-        super::prepare_args("shot", &mut args);
-        assert_eq!(args, serde_json::json!({ "window": "Notepad", "inline": true }));
+        use serde_json::{Value, json};
+        let args = json!({ "window": "Notepad", "path": "/tmp/x.png" });
+        assert_eq!(super::prepare_args("shot", Some(&args)), Ok(json!({ "window": "Notepad", "inline": true })));
+        assert_eq!(super::prepare_args("shot", None), Ok(json!({ "inline": true })));
+        assert_eq!(super::prepare_args("shot", Some(&Value::Null)), Ok(json!({ "inline": true })));
 
-        let mut empty = serde_json::Value::Null;
-        super::prepare_args("shot", &mut empty);
-        assert_eq!(empty, serde_json::json!({ "inline": true }));
+        let other = json!({ "pid": 1, "path": "kept" });
+        assert_eq!(super::prepare_args("proc", Some(&other)), Ok(other.clone()));
+    }
 
-        let mut other = serde_json::json!({ "pid": 1, "path": "kept" });
-        super::prepare_args("proc", &mut other);
-        assert_eq!(other["path"], "kept");
+    #[test]
+    fn non_object_arguments_are_rejected_not_panicking() {
+        use serde_json::json;
+        for bad in [json!("x"), json!(1), json!(true), json!([1, 2])] {
+            for name in ["shot", "click", "proc"] {
+                assert!(super::prepare_args(name, Some(&bad)).is_err(), "{name} accepted {bad}");
+            }
+        }
     }
 
     #[test]
