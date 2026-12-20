@@ -61,8 +61,39 @@ impl Upstream {
     }
 }
 
-fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
-    json!({ "name": name, "description": description, "inputSchema": { "type": "object", "properties": props, "required": required } })
+/// MCP tool annotations (spec 2025-03-26+). Every tool states all four hints explicitly so
+/// hosts never fall back to the spec defaults (which assume destructive + open world).
+#[derive(Clone, Copy)]
+struct Hints {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+/// Only observes the desktop, device, process or in-app probe.
+const READ: Hints = Hints { read_only: true, destructive: false, idempotent: true, open_world: false };
+/// Changes UI presentation only (expand/collapse, scroll); repeating it is a no-op.
+const VIEW: Hints = Hints { read_only: false, destructive: false, idempotent: true, open_world: false };
+/// Drives an arbitrary app: whatever the target does in response (delete, send, submit) is
+/// out of our hands. On Android invoke/toggle/select/focus are a plain tap, and on Linux
+/// toggle/select run the element's default action, so they are classed with click.
+const ACT: Hints = Hints { read_only: false, destructive: true, idempotent: false, open_world: true };
+/// Ends a local process; pid reuse means a repeat call may hit a different process.
+const KILL: Hints = Hints { read_only: false, destructive: true, idempotent: false, open_world: false };
+
+fn tool(name: &str, description: &str, props: Value, required: &[&str], h: Hints) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": props, "required": required },
+        "annotations": {
+            "readOnlyHint": h.read_only,
+            "destructiveHint": h.destructive,
+            "idempotentHint": h.idempotent,
+            "openWorldHint": h.open_world,
+        },
+    })
 }
 
 fn tools() -> Vec<Value> {
@@ -71,28 +102,28 @@ fn tools() -> Vec<Value> {
     let win = json!({ "type": "string", "description": "part of the window title" });
     let app = json!({ "type": "string", "description": "app name passed to playdesk_probe::Probe::start(app)" });
     vec![
-        tool("windows", "List top-level windows (title, pid, size).", json!({}), &[]),
-        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Includes tree_gen so stale IDs from concurrent clients are rejected.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[]),
-        tool("wait", "Wait until an element whose name or value contains text appears in the window.", json!({ "text": { "type": "string" }, "window": win, "pid": { "type": "integer" }, "timeout_ms": { "type": "integer" } }), &["text"]),
-        tool("invoke", "Activate an element (button, link, menu item) through accessibility. Works without a visible desktop.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
-        tool("set_value", "Set the text of an edit field through accessibility.", json!({ "id": id, "value": { "type": "string" }, "tree_gen": tree_gen }), &["id", "value"]),
-        tool("toggle", "Toggle a checkbox or switch.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
-        tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" }, "tree_gen": tree_gen }), &["id"]),
-        tool("select", "Select a list or tab item.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
-        tool("focus", "Move keyboard focus to an element.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
-        tool("scroll_into_view", "Scroll an element into view through accessibility.", json!({ "id": id, "tree_gen": tree_gen }), &["id"]),
-        tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "tree_gen": tree_gen, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[]),
-        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id, "tree_gen": tree_gen }), &["text"]),
-        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" } }), &["keys"]),
-        tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id, "tree_gen": tree_gen }), &[]),
-        tool("launch", "Start a program in the desktop session (or Android package with --adb).", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"]),
-        tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"]),
-        tool("proc", "CPU %, memory and GPU use of a process and all its children.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"]),
-        tool("gpu", "Graphics adapters on the machine.", json!({}), &[]),
-        tool("probe_metrics", "Read live FPS, p50/p95/p99 frame time, dropped frames, and input-to-frame latency from an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_state", "Read structured app state published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"]),
-        tool("probe_action", "Invoke a named semantic action registered in an app embedding `playdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"]),
+        tool("windows", "List top-level windows (title, pid, size).", json!({}), &[], READ),
+        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Includes tree_gen so stale IDs from concurrent clients are rejected.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[], READ),
+        tool("wait", "Wait until an element whose name or value contains text appears in the window.", json!({ "text": { "type": "string" }, "window": win, "pid": { "type": "integer" }, "timeout_ms": { "type": "integer" } }), &["text"], READ),
+        tool("invoke", "Activate an element (button, link, menu item) through accessibility. Works without a visible desktop.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
+        tool("set_value", "Set the text of an edit field through accessibility.", json!({ "id": id, "value": { "type": "string" }, "tree_gen": tree_gen }), &["id", "value"], ACT),
+        tool("toggle", "Toggle a checkbox or switch.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
+        tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" }, "tree_gen": tree_gen }), &["id"], VIEW),
+        tool("select", "Select a list or tab item.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
+        tool("focus", "Move keyboard focus to an element.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
+        tool("scroll_into_view", "Scroll an element into view through accessibility.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], VIEW),
+        tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "tree_gen": tree_gen, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[], ACT),
+        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id, "tree_gen": tree_gen }), &["text"], ACT),
+        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" } }), &["keys"], ACT),
+        tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id, "tree_gen": tree_gen }), &[], READ),
+        tool("launch", "Start a program in the desktop session (or Android package with --adb).", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"], ACT),
+        tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"], KILL),
+        tool("proc", "CPU %, memory and GPU use of a process and all its children.", json!({ "pid": { "type": "integer" }, "sample_ms": { "type": "integer" } }), &["pid"], READ),
+        tool("gpu", "Graphics adapters on the machine.", json!({}), &[], READ),
+        tool("probe_metrics", "Read live FPS, p50/p95/p99 frame time, dropped frames, and input-to-frame latency from an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
+        tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
+        tool("probe_state", "Read structured app state published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
+        tool("probe_action", "Invoke a named semantic action registered in an app embedding `playdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"], ACT),
     ]
 }
 
@@ -200,5 +231,47 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), t.len());
+    }
+
+    #[test]
+    fn every_tool_declares_all_four_annotation_hints() {
+        const HINTS: [&str; 4] = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
+        let t = super::tools();
+        assert_eq!(t.len(), 22, "tool added or removed: classify its annotations");
+        for tool in &t {
+            let name = tool["name"].as_str().unwrap();
+            let ann = tool["annotations"].as_object().unwrap_or_else(|| panic!("{name}: no annotations"));
+            for h in HINTS {
+                assert!(ann.get(h).is_some_and(|v| v.is_boolean()), "{name}: `{h}` missing or not a boolean");
+            }
+            if ann["readOnlyHint"] == true {
+                assert_eq!(ann["destructiveHint"], false, "{name}: read-only tool marked destructive");
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_classes_match_handlers() {
+        let t = super::tools();
+        let hint = |name: &str, h: &str| -> bool {
+            let tool = t.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("no tool {name}"));
+            tool["annotations"][h].as_bool().unwrap()
+        };
+        let mut read_only: Vec<_> =
+            t.iter().filter(|x| x["annotations"]["readOnlyHint"] == true).map(|x| x["name"].as_str().unwrap()).collect();
+        read_only.sort_unstable();
+        assert_eq!(
+            read_only,
+            ["gpu", "probe_metrics", "probe_state", "probe_tree", "proc", "shot", "tree", "wait", "windows"]
+        );
+        for name in ["invoke", "set_value", "toggle", "select", "focus", "click", "type", "key", "launch", "kill", "probe_action"] {
+            assert!(hint(name, "destructiveHint"), "{name} should be destructive");
+            assert!(!hint(name, "idempotentHint"), "{name} should not be idempotent");
+        }
+        for name in ["expand", "scroll_into_view"] {
+            assert!(!hint(name, "readOnlyHint") && !hint(name, "destructiveHint") && hint(name, "idempotentHint"));
+        }
+        assert!(hint("launch", "openWorldHint"));
+        assert!(!hint("kill", "openWorldHint"));
     }
 }
