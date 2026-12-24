@@ -312,7 +312,9 @@ impl Lin {
                     _ => "1",
                 };
                 let st = Command::new("xdotool")
-                    .args(["mousemove", "--sync", &x.to_string(), &y.to_string(), "click", btn])
+                    // No `--sync`: it waits for a pointer-motion event, which never arrives when the
+                    // pointer is already at the target, so every repeated click stalled for ~15 s.
+                    .args(["mousemove", &x.to_string(), &y.to_string(), "click", btn])
                     .status()
                     .context("run `xdotool` (install xdotool for synthetic mouse clicks on X11)")?;
                 if !st.success() {
