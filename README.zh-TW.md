@@ -29,7 +29,7 @@ Playdesk 將 **原生系統無障礙驅動**（`playdesk`）、**App 內嵌探�
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Windows** | 支援（UI Automation：`invoke`/`toggle`/`select`/`set_value`） | 支援（`SendInput`） | 支援（PrintWindow / GDI） | 支援（PDH/DXGI + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 Windows Worker `.exe`） |
 | **Linux** | 支援（AT-SPI，CI 具 Xvfb+GTK3 端對端測試） | X11 支援（`xdotool`；Wayland 規劃中） | X11 支援（`import`/`scrot`；Wayland 規劃中） | 支援（`/proc` + 本機 Probe IPC 與 HubLogSink） | 支援（本機 Runner + Docker Xvfb） |
-| **macOS** | 支援（Accessibility JXA：`AXPress`、`AXValue` `set_value`） | 支援（CGEvent / System Events） | 支援（`screencapture -l <CGWindowID>`） | 支援（`ps` + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
+| **macOS** | 支援（原生 Accessibility API：`AXPress`、`AXValue` `set_value`、toggle） | 支援（CGEvent 滑鼠、按鍵與 Unicode 文字） | 支援（`screencapture -l <CGWindowID>`） | 支援（`ps` + 本機 Probe IPC 與 HubLogSink） | 支援（遠端 macOS Worker `.app`/`.dmg`） |
 | **Android** | 支援（`uiautomator` XML＋CLI 節點快取持久化） | 支援（`adb input`，完整 shell 引號跳脫） | 支援（`adb exec-out screencap -p`） | `dumpsys meminfo` + `HubLogSink` 實機日誌回傳 | 支援（本機 APK + KVM 模擬器） |
 | **iOS** | 無系統自動化驅動（改走模擬器與 Hub） | 無系統自動化驅動 | 由 macOS Worker 擷取模擬器截圖 | `HubLogSink` 實機日誌與當機回傳 | 支援（macOS Worker：模擬器 + `.ipa`） |
 | **Web (WASM)** | DOM 請用 Playwright | 請用 Playwright | 由 Hub 獨立預覽埠（`:8081`）託管 | 瀏覽器 Console / Hub 建置紀錄 | 支援（WASM 打包 + 獨立預覽埠） |
@@ -120,7 +120,7 @@ PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 | :--- | :--- |
 | **Linux** | X11 桌面工作階段與無障礙匯流排（`at-spi2-core`）。`click`／`type`／`key` 需要 `xdotool`，`shot` 需要 `imagemagick` 或 `scrot`。glibc 2.35 以上；`v0.1.1` 的執行檔在較舊的系統上會印出無害的 `GLIBC_2.39 not found` 警告。 |
 | **Windows** | Windows 10 以上。`playdesk install` 會建立排程工作，登入時在桌面工作階段啟動 host。 |
-| **macOS** | 在「系統設定 → 隱私權與安全性」授予執行 `playdesk host` 的終端機「輔助使用」權限，`shot` 另需「螢幕錄製」。 |
+| **macOS** | 在「系統設定 → 隱私權與安全性」授予執行 `playdesk host` 的 App（終端機，或啟動它的程式）「輔助使用」權限，`shot` 另需「螢幕錄製」。找不到「輔助使用」時，可用 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接開啟。 |
 | **Android** | `PATH` 上有 `adb`，且 `adb devices` 看得到裝置。不需要 host。 |
 
 `playdesk host` 必須在要操作的桌面工作階段內、以同一個使用者啟動；從單純的 SSH 登入啟動會看不到任何視窗。預先編譯檔的下載指令與無頭 Linux 的設定方式見 [README.md](README.md#quick-start)。

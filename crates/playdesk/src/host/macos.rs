@@ -1,8 +1,10 @@
-//! macOS desktop host using Accessibility (System Events via JXA/osascript),
-//! `screencapture` for PNG verification shots, and `ps`/`system_profiler` for metrics.
+//! macOS desktop host: the Accessibility API (AXUIElement) for the tree and semantic actions,
+//! CoreGraphics events for mouse and keyboard, `screencapture` for PNG verification shots,
+//! and `ps`/`system_profiler` for metrics.
 //!
-//! Requires Accessibility permission for the terminal/host binary in
-//! System Settings → Privacy & Security → Accessibility.
+//! Requires Accessibility permission for the app that runs the host (the terminal, or whatever
+//! launched it) in System Settings → Privacy & Security → Accessibility. `shot` additionally
+//! needs Screen Recording.
 
 use crate::host::Platform;
 use crate::proto::Node;
@@ -10,32 +12,383 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-pub struct Mac {
+type CFTypeRef = *const c_void;
+type AXError = i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: CFTypeRef;
+    fn CFRelease(cf: CFTypeRef);
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, len: isize, encoding: u32, external: u8) -> CFTypeRef;
+    fn CFStringGetLength(s: CFTypeRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(s: CFTypeRef, buf: *mut u8, size: isize, encoding: u32) -> u8;
+    fn CFArrayGetCount(a: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
+    fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> u8;
+    fn CFBooleanGetValue(b: CFTypeRef) -> u8;
+    fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> AXError;
+    fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> AXError;
+    fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFTypeRef, value: CFTypeRef) -> AXError;
+    fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFTypeRef) -> AXError;
+    fn AXUIElementPerformAction(el: CFTypeRef, action: CFTypeRef) -> AXError;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
+    fn CGEventCreateMouseEvent(source: CFTypeRef, kind: u32, pos: CGPoint, button: u32) -> CFTypeRef;
+    fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, down: u8) -> CFTypeRef;
+    fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, len: usize, text: *const u16);
+    fn CGEventSetFlags(event: CFTypeRef, flags: u64);
+    fn CGEventPost(tap: u32, event: CFTypeRef);
+}
+
+const UTF8: u32 = 0x0800_0100;
+const AX_VALUE_POINT: u32 = 1;
+const AX_VALUE_SIZE: u32 = 2;
+const CF_NUMBER_DOUBLE: isize = 13;
+const NO_PERMISSION: &str = "macOS Accessibility permission is missing: in System Settings → Privacy & Security → Accessibility, enable the app that runs `playdesk host` (your terminal, or the app that launched it)";
+
+/// An owned CoreFoundation object, released on drop
+struct Cf(CFTypeRef);
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null object this value owns one reference to
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+impl Cf {
+    /// Take ownership of a +1 reference; `None` for null
+    fn owned(p: CFTypeRef) -> Option<Self> {
+        (!p.is_null()).then_some(Self(p))
+    }
+
+    /// Retain a borrowed reference
+    fn retained(p: CFTypeRef) -> Option<Self> {
+        // SAFETY: `p` is checked non-null and points to a live CF object borrowed from its container
+        (!p.is_null()).then(|| Self(unsafe { CFRetain(p) }))
+    }
+
+    fn str(s: &str) -> Self {
+        // SAFETY: the pointer and length describe `s`, which is valid UTF-8; the call copies the bytes
+        Self(unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, UTF8, 0) })
+    }
+
+    fn is(&self, type_id: usize) -> bool {
+        // SAFETY: `self.0` is a live CF object
+        unsafe { CFGetTypeID(self.0) == type_id }
+    }
+
+    /// Strings, numbers and booleans as text; `None` for anything else
+    fn text(&self) -> Option<String> {
+        // SAFETY: each branch checks the dynamic type before calling the accessor for that type,
+        // and the buffers passed are sized as the API asks
+        unsafe {
+            if self.is(CFStringGetTypeID()) {
+                let cap = CFStringGetMaximumSizeForEncoding(CFStringGetLength(self.0), UTF8) + 1;
+                let mut buf = vec![0u8; cap as usize];
+                if CFStringGetCString(self.0, buf.as_mut_ptr(), cap, UTF8) == 0 {
+                    return None;
+                }
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                buf.truncate(end);
+                String::from_utf8(buf).ok()
+            } else if self.is(CFBooleanGetTypeID()) {
+                Some(if CFBooleanGetValue(self.0) != 0 { "1" } else { "0" }.to_string())
+            } else if self.is(CFNumberGetTypeID()) {
+                let mut v = 0f64;
+                CFNumberGetValue(self.0, CF_NUMBER_DOUBLE, (&raw mut v).cast());
+                Some(if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        self.text().is_some_and(|t| t == "1")
+    }
+
+    /// Items of a CFArray, each retained
+    fn items(&self) -> Vec<Cf> {
+        // SAFETY: the type is checked first, and indices stay below the reported count
+        unsafe {
+            if !self.is(CFArrayGetTypeID()) {
+                return Vec::new();
+            }
+            (0..CFArrayGetCount(self.0)).filter_map(|i| Cf::retained(CFArrayGetValueAtIndex(self.0, i))).collect()
+        }
+    }
+
+    // --- AXUIElement helpers (valid when `self` is an AXUIElementRef) ---
+
+    fn attr(&self, name: &str) -> Option<Cf> {
+        let key = Cf::str(name);
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: both arguments are live objects and `out` is a valid place for the result
+        let err = unsafe { AXUIElementCopyAttributeValue(self.0, key.0, &mut out) };
+        if err != 0 {
+            return None;
+        }
+        Cf::owned(out)
+    }
+
+    fn attr_text(&self, name: &str) -> String {
+        self.attr(name).and_then(|v| v.text()).unwrap_or_default()
+    }
+
+    /// An AXValue-wrapped CGPoint or CGSize attribute as two numbers
+    fn attr_pair(&self, name: &str, kind: u32) -> [i32; 2] {
+        let mut p = CGPoint::default();
+        if let Some(v) = self.attr(name) {
+            // SAFETY: CGPoint and CGSize are both two f64s; a type mismatch makes the call fail and leave `p` zeroed
+            unsafe { AXValueGetValue(v.0, kind, (&raw mut p).cast()) };
+        }
+        [p.x as i32, p.y as i32]
+    }
+
+    fn rect(&self) -> [i32; 4] {
+        let [x, y] = self.attr_pair("AXPosition", AX_VALUE_POINT);
+        let [w, h] = self.attr_pair("AXSize", AX_VALUE_SIZE);
+        [x, y, w, h]
+    }
+
+    fn action_names(&self) -> Vec<String> {
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: `self.0` is a live element and `out` is a valid place for the result
+        if unsafe { AXUIElementCopyActionNames(self.0, &mut out) } != 0 {
+            return Vec::new();
+        }
+        Cf::owned(out).map(|a| a.items().iter().filter_map(Cf::text).collect()).unwrap_or_default()
+    }
+
+    fn perform(&self, action: &str) -> Result<()> {
+        let name = Cf::str(action);
+        // SAFETY: both arguments are live objects
+        ax_result(unsafe { AXUIElementPerformAction(self.0, name.0) })
+    }
+
+    fn set(&self, attr: &str, value: CFTypeRef) -> Result<()> {
+        let key = Cf::str(attr);
+        // SAFETY: all three arguments are live objects
+        ax_result(unsafe { AXUIElementSetAttributeValue(self.0, key.0, value) })
+    }
+}
+
+fn ax_result(err: AXError) -> Result<()> {
+    match err {
+        0 => Ok(()),
+        -25202 => bail!("the element is gone; re-run `tree`"),
+        -25205 | -25206 => bail!("the element does not support this"),
+        -25211 => bail!("{NO_PERMISSION}"),
+        -25212 => bail!("the application did not answer in time"),
+        e => bail!("the application refused (AXError {e})"),
+    }
+}
+
+fn ensure_trusted() -> Result<()> {
+    // SAFETY: no arguments, no preconditions
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        bail!("{NO_PERMISSION}");
+    }
+    Ok(())
+}
+
+fn app_element(pid: u32) -> Option<Cf> {
+    // SAFETY: any pid is accepted; an element for a dead process just fails later calls
+    Cf::owned(unsafe { AXUIElementCreateApplication(pid as i32) })
+}
+
+/// Pids that own a normal (layer 0) window, front to back, without duplicates
+fn window_owner_pids() -> Vec<u32> {
+    // SAFETY: option 0 lists all windows; the result is an owned CFArray of CFDictionary
+    let Some(list) = Cf::owned(unsafe { CGWindowListCopyWindowInfo(0, 0) }) else {
+        return Vec::new();
+    };
+    let (pid_key, layer_key) = (Cf::str("kCGWindowOwnerPID"), Cf::str("kCGWindowLayer"));
+    let num = |d: &Cf, k: &Cf| -> Option<i64> {
+        // SAFETY: `d` is a CFDictionary from the window list and `k` a CFString key
+        Cf::retained(unsafe { CFDictionaryGetValue(d.0, k.0) })?.text()?.parse().ok()
+    };
+    let mut pids = Vec::new();
+    for w in list.items() {
+        if num(&w, &layer_key) != Some(0) {
+            continue;
+        }
+        if let Some(pid) = num(&w, &pid_key).and_then(|p| u32::try_from(p).ok())
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn post_mouse(x: i32, y: i32, right: bool) {
+    let p = CGPoint { x: x as f64, y: y as f64 };
+    let (down, up, button) = if right { (3, 4, 1) } else { (1, 2, 0) };
+    for kind in [5, down, up] {
+        // SAFETY: a null source is allowed; the event is owned here and released by `Cf`
+        if let Some(ev) = Cf::owned(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, p, button) }) {
+            // SAFETY: `ev` is a live event; tap 0 is the HID event tap
+            unsafe { CGEventPost(0, ev.0) };
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn post_key(code: u16, flags: u64, text: Option<&[u16]>) {
+    for down in [1u8, 0] {
+        // SAFETY: a null source is allowed; the event is owned here and released by `Cf`
+        if let Some(ev) = Cf::owned(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) }) {
+            // SAFETY: `ev` is a live event, and `text` (when given) outlives the call, which copies it
+            unsafe {
+                if let Some(t) = text {
+                    CGEventKeyboardSetUnicodeString(ev.0, t.len(), t.as_ptr());
+                } else {
+                    CGEventSetFlags(ev.0, flags);
+                }
+                CGEventPost(0, ev.0);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+/// Type text as Unicode key events, which do not go through the keyboard layout or input method
+fn post_text(text: &str) {
+    let mut chunk: Vec<u16> = Vec::new();
+    let flush = |chunk: &mut Vec<u16>| {
+        if !chunk.is_empty() {
+            post_key(0, 0, Some(chunk));
+            chunk.clear();
+        }
+    };
+    for ch in text.chars() {
+        if ch == '\n' {
+            flush(&mut chunk);
+            post_key(36, 0, None);
+            continue;
+        }
+        let mut buf = [0u16; 2];
+        chunk.extend_from_slice(ch.encode_utf16(&mut buf));
+        if chunk.len() >= 16 {
+            flush(&mut chunk);
+        }
+    }
+    flush(&mut chunk);
+}
+
+/// Parse `cmd+shift+a`, `enter`, `alt+f4` … into a virtual key code and modifier flags
+fn parse_keys(keys: &str) -> Result<(u16, u64)> {
+    let mut flags = 0u64;
+    let mut code = None;
+    for part in keys.split('+').map(str::trim) {
+        match part {
+            "cmd" | "command" | "meta" | "win" | "super" => flags |= 0x0010_0000,
+            "shift" => flags |= 0x0002_0000,
+            "ctrl" | "control" => flags |= 0x0004_0000,
+            "alt" | "option" | "opt" => flags |= 0x0008_0000,
+            k => code = Some(key_code(k).with_context(|| format!("unsupported key `{k}` on macOS"))?),
+        }
+    }
+    Ok((code.with_context(|| format!("`{keys}` names no key, only modifiers"))?, flags))
+}
+
+fn key_code(k: &str) -> Option<u16> {
+    const ANSI: &[(char, u16)] = &[
+        ('a', 0), ('s', 1), ('d', 2), ('f', 3), ('h', 4), ('g', 5), ('z', 6), ('x', 7), ('c', 8), ('v', 9),
+        ('b', 11), ('q', 12), ('w', 13), ('e', 14), ('r', 15), ('y', 16), ('t', 17), ('1', 18), ('2', 19),
+        ('3', 20), ('4', 21), ('6', 22), ('5', 23), ('=', 24), ('9', 25), ('7', 26), ('-', 27), ('8', 28),
+        ('0', 29), (']', 30), ('o', 31), ('u', 32), ('[', 33), ('i', 34), ('p', 35), ('l', 37), ('j', 38),
+        ('\'', 39), ('k', 40), (';', 41), ('\\', 42), (',', 43), ('/', 44), ('n', 45), ('m', 46), ('.', 47),
+        ('`', 50),
+    ];
+    Some(match k {
+        "enter" | "return" => 36,
+        "tab" => 48,
+        "space" => 49,
+        "backspace" | "back" => 51,
+        "delete" | "del" => 117,
+        "escape" | "esc" => 53,
+        "home" => 115,
+        "end" => 119,
+        "pageup" | "pgup" => 116,
+        "pagedown" | "pgdn" => 121,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
+        _ => {
+            let mut it = k.chars();
+            let (c, None) = (it.next()?, it.next()) else { return None };
+            ANSI.iter().find(|(ch, _)| *ch == c).map(|(_, code)| *code)?
+        }
+    })
+}
+
+/// Nodes and live elements of one tree walk, by id
+#[derive(Default)]
+struct Snapshot {
     nodes: HashMap<u32, Node>,
-    node_paths: HashMap<u32, Vec<usize>>,
-    tree_pid: Option<u32>,
-    tree_window_index: Option<usize>,
-    tree_window_title: Option<String>,
+    els: HashMap<u32, Cf>,
+    pid: Option<u32>,
+}
+
+pub struct Mac {
+    /// The snapshot element ids resolve against
+    live: Snapshot,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
-    /// Raw result of the last `no_cache` tree, promoted to the live cache by `commit_staged`
-    staged: Option<(Value, Vec<Node>)>,
+    /// Result of the last `no_cache` tree, promoted to `live` by `commit_staged`
+    staged: Option<Snapshot>,
 }
 
 impl Mac {
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            nodes: HashMap::new(),
-            node_paths: HashMap::new(),
-            tree_pid: None,
-            tree_window_index: None,
-            tree_window_title: None,
-            next_id: 1,
-            staged: None,
-        })
+        // Do not let one unresponsive application stall every call for the default 6 s per attribute.
+        // SAFETY: the system-wide element is a valid target for the process-wide timeout
+        if let Some(sys) = Cf::owned(unsafe { AXUIElementCreateSystemWide() }) {
+            unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.5) };
+        }
+        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None })
     }
 
     fn run_jxa(script: &str) -> Result<String> {
@@ -45,150 +398,168 @@ impl Mac {
             .context("run osascript (JXA)")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            bail!("macOS Accessibility error: {err}");
+            bail!("macOS scripting error: {err}");
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        id
+    }
+
+    /// Every top-level window as (pid, element, title), front application first
+    fn all_windows(pid: Option<u32>) -> Vec<(u32, Cf, String)> {
+        let mut out = Vec::new();
+        for p in window_owner_pids().into_iter().filter(|p| pid.is_none_or(|want| want == *p)) {
+            let Some(app) = app_element(p) else { continue };
+            let Some(wins) = app.attr("AXWindows") else { continue };
+            let app_name = app.attr_text("AXTitle");
+            for w in wins.items() {
+                let title = w.attr_text("AXTitle");
+                out.push((p, w, if title.is_empty() { app_name.clone() } else { title }));
+            }
+        }
+        out
+    }
+
     fn list_windows(&mut self) -> Result<Vec<Node>> {
-        let start_id = self.next_id;
-        let script = format!(
-            r#"
-const se = Application("System Events");
-const out = [];
-let id = {start_id};
-for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
-  let pid = 0;
-  try {{ pid = p.unixId(); }} catch (e) {{}}
-  let pname = "";
-  try {{ pname = p.name(); }} catch (e) {{}}
-  let wins = [];
-  try {{ wins = p.windows(); }} catch (e) {{}}
-  for (const w of wins) {{
-    let title = pname;
-    try {{ const t = w.name(); if (t) title = t; }} catch (e) {{}}
-    let pos = [0, 0], sz = [0, 0];
-    try {{ pos = w.position(); sz = w.size(); }} catch (e) {{}}
-    out.push({{ id: id++, depth: 0, role: "window", name: title, rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions: [], pid: pid }});
-  }}
-}}
-JSON.stringify(out);
-"#
-        );
-        let raw = Self::run_jxa(&script)?;
-        let nodes: Vec<Node> = serde_json::from_str(&raw).unwrap_or_default();
-        if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
-            self.next_id = max_seen.checked_add(1).unwrap_or(1);
+        ensure_trusted()?;
+        let mut nodes = Vec::new();
+        for (pid, w, title) in Self::all_windows(None) {
+            let id = self.alloc_id();
+            nodes.push(Node {
+                id,
+                depth: 0,
+                role: "window".into(),
+                name: title,
+                value: None,
+                automation_id: String::new(),
+                rect: w.rect(),
+                states: vec![],
+                actions: vec![],
+                pid: Some(pid),
+            });
         }
         Ok(nodes)
     }
 
+    fn describe(&mut self, el: &Cf, depth: u32, pid: Option<u32>) -> Node {
+        let role = el.attr_text("AXRole").trim_start_matches("AX").to_lowercase();
+        let role = if role.is_empty() { "element".to_string() } else { role };
+        let mut name = el.attr_text("AXTitle");
+        if name.is_empty() {
+            name = el.attr_text("AXDescription");
+        }
+        let subrole = el.attr_text("AXSubrole");
+        if name.is_empty() {
+            // The window's title-bar buttons carry no title, only a subrole
+            name = match subrole.as_str() {
+                "AXCloseButton" => "close",
+                "AXMinimizeButton" => "minimize",
+                "AXZoomButton" | "AXFullScreenButton" => "zoom",
+                _ => "",
+            }
+            .to_string();
+        }
+        let value = el.attr("AXValue").and_then(|v| v.text()).filter(|v| v.len() < 200);
+        let toggles = matches!(role.as_str(), "checkbox" | "radiobutton") || subrole == "AXSwitch";
+        let mut states = Vec::new();
+        if el.attr("AXFocused").is_some_and(|v| v.truthy()) {
+            states.push("focused".to_string());
+        }
+        if el.attr("AXEnabled").is_some_and(|v| !v.truthy()) {
+            states.push("disabled".to_string());
+        }
+        if toggles && value.as_deref() == Some("1") {
+            states.push("on".to_string());
+        }
+        let mut actions = Vec::new();
+        if el.action_names().iter().any(|a| a == "AXPress") {
+            actions.push(if toggles { "toggle" } else { "invoke" }.to_string());
+        }
+        if ["textfield", "textarea", "combobox", "searchfield"].iter().any(|r| role.contains(r)) {
+            actions.push("set_value".to_string());
+        }
+        Node {
+            id: self.alloc_id(),
+            depth: depth as u16,
+            role,
+            name,
+            value,
+            automation_id: el.attr_text("AXIdentifier"),
+            rect: el.rect(),
+            states,
+            actions,
+            pid,
+        }
+    }
+
+    fn walk(&mut self, el: Cf, depth: u32, limits: (u32, usize), pid: Option<u32>, out: &mut Vec<Node>, snap: &mut Snapshot) -> bool {
+        if out.len() >= limits.1 {
+            return true;
+        }
+        let node = self.describe(&el, depth, pid);
+        let kids = if depth < limits.0 { el.attr("AXChildren").map(|c| c.items()).unwrap_or_default() } else { Vec::new() };
+        snap.nodes.insert(node.id, node.clone());
+        snap.els.insert(node.id, el);
+        out.push(node);
+        let mut truncated = false;
+        for k in kids {
+            truncated |= self.walk(k, depth + 1, limits, None, out, snap);
+        }
+        truncated
+    }
+
     fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize, no_cache: bool) -> Result<(Vec<Node>, bool)> {
-        let win_filter = serde_json::to_string(&window.unwrap_or(""))?;
-        let pid_filter = pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-        let start_id = self.next_id;
-        let script = format!(
-            r#"
-const se = Application("System Events");
-const wantTitle = {win_filter}.toLowerCase();
-const wantPid = {pid_filter};
-const maxDepth = {max_depth};
-const maxNodes = {max_nodes};
-let targetWin = null;
-let targetPid = null;
-let targetWinIdx = null;
-let targetWinTitle = "";
-for (const p of se.applicationProcesses.whose({{ backgroundOnly: false }})()) {{
-  let ppid = 0; try {{ ppid = p.unixId(); }} catch (e) {{}}
-  if (wantPid !== null && ppid !== wantPid) continue;
-  let wins = []; try {{ wins = p.windows(); }} catch (e) {{}}
-  for (let wi = 0; wi < wins.length; wi++) {{
-    const w = wins[wi];
-    let title = ""; try {{ title = String(w.name() || ""); }} catch (e) {{}}
-    if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
-      targetWin = w; targetPid = ppid; targetWinIdx = wi; targetWinTitle = title; break;
-    }}
-  }}
-  if (targetWin) break;
-}}
-if (!targetWin) {{ JSON.stringify({{ nodes: [], paths: {{}}, pid: null, win_idx: null, win_title: null, truncated: false }}); }}
-else {{
-  const out = [];
-  const paths = {{}};
-  let nextId = {start_id};
-  let truncated = false;
-  function walk(el, depth, path) {{
-    if (out.length >= maxNodes) {{ truncated = true; return; }}
-    let role = "element", name = "", val = null, pos = [0, 0], sz = [0, 0], actions = [];
-    try {{ role = String(el.role() || "element").replace(/^AX/, "").toLowerCase(); }} catch (e) {{}}
-    try {{ name = String(el.title() || el.description() || el.name() || ""); }} catch (e) {{}}
-    try {{ const v = el.value(); if (v !== null && v !== undefined && String(v).length < 200) val = String(v); }} catch (e) {{}}
-    try {{ pos = el.position(); sz = el.size(); }} catch (e) {{}}
-    try {{
-      const actNames = el.actions.name();
-      if (actNames && actNames.includes("AXPress")) actions.push("invoke");
-    }} catch (e) {{}}
-    if (role.includes("textfield") || role.includes("textarea") || role.includes("combobox") || role.includes("searchfield")) {{
-      actions.push("set_value");
-    }}
-    const curId = nextId++;
-    paths[String(curId)] = path;
-    out.push({{ id: curId, depth, role, name, value: val, automation_id: "", rect: [pos[0]|0, pos[1]|0, sz[0]|0, sz[1]|0], states: [], actions, pid: depth === 0 ? targetPid : null }});
-    if (depth < maxDepth) {{
-      let kids = [];
-      try {{ kids = el.uiElements(); }} catch (e) {{}}
-      for (let i = 0; i < kids.length; i++) walk(kids[i], depth + 1, path.concat([i]));
-    }}
-  }}
-  walk(targetWin, 0, []);
-  JSON.stringify({{ nodes: out, paths, pid: targetPid, win_idx: targetWinIdx, win_title: targetWinTitle, truncated }});
-}}
-"#
-        );
-        let raw = Self::run_jxa(&script)?;
-        let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "truncated": false }));
-        let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
-        let truncated = v["truncated"].as_bool().unwrap_or(false);
-        if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
-            self.next_id = max_seen.checked_add(1).unwrap_or(1);
+        ensure_trusted()?;
+        let want = window.unwrap_or("").to_lowercase();
+        let target = Self::all_windows(pid).into_iter().find(|(_, _, title)| want.is_empty() || title.to_lowercase().contains(&want));
+        let mut nodes = Vec::new();
+        let mut snap = Snapshot::default();
+        let mut truncated = false;
+        if let Some((wpid, win, _)) = target {
+            snap.pid = Some(wpid);
+            truncated = self.walk(win, 0, (max_depth, max_nodes), Some(wpid), &mut nodes, &mut snap);
         }
         if no_cache {
-            self.staged = Some((v, nodes.clone()));
+            self.staged = Some(snap);
         } else {
-            self.apply_snapshot(&v, &nodes);
+            self.live = snap;
             self.staged = None;
         }
         Ok((nodes, truncated))
     }
 
-    /// Make one tree result the live cache that element ids resolve against.
-    fn apply_snapshot(&mut self, v: &Value, nodes: &[Node]) {
-        self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
-        self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
-        self.tree_window_title = v["win_title"].as_str().map(String::from);
-        self.nodes.clear();
-        self.node_paths.clear();
-        for n in nodes {
-            self.nodes.insert(n.id, n.clone());
-        }
-        if let Some(obj) = v["paths"].as_object() {
-            for (k, arr) in obj {
-                if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
-                    self.node_paths.insert(id, path);
-                }
-            }
-        }
-    }
-
     /// Promote the staged `no_cache` snapshot, but only if it is the one that holds `id`.
     fn commit_staged(&mut self, id: u32) -> Result<()> {
         match self.staged.take() {
-            Some((v, nodes)) if nodes.iter().any(|n| n.id == id) => {
-                self.apply_snapshot(&v, &nodes);
+            Some(snap) if snap.nodes.contains_key(&id) => {
+                self.live = snap;
                 Ok(())
             }
             _ => bail!("staged snapshot is gone; run `tree`"),
         }
+    }
+
+    fn el(&self, p: &Value) -> Result<(u32, &Cf, &Node)> {
+        let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+        let el = self.live.els.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
+        let node = self.live.nodes.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
+        Ok((id, el, node))
+    }
+
+    /// Bring the application of the current tree to the front and focus `el`, so key events reach it
+    fn focus(&self, el: &Cf) -> Result<()> {
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        let yes = unsafe { kCFBooleanTrue };
+        if let Some(app) = self.live.pid.and_then(app_element) {
+            let _ = app.set("AXFrontmost", yes);
+        }
+        el.set("AXFocused", yes)?;
+        std::thread::sleep(Duration::from_millis(120));
+        Ok(())
     }
 
     fn resolve_cg_window_id(&self, window: Option<&str>, pid: Option<u32>) -> Option<u32> {
@@ -216,45 +587,6 @@ found === null ? "" : String(found);
 "#
         );
         Self::run_jxa(&script).ok().and_then(|s| s.trim().parse::<u32>().ok())
-    }
-
-    fn perform_ax_on_node(&self, id: u32, action_js: &str) -> Result<String> {
-        let pid = self.tree_pid.context("no window selected; run `tree` first")?;
-        let win_idx = self.tree_window_index.context("no window selected; run `tree` first")?;
-        let path = self.node_paths.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
-        let node = self.nodes.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
-        let path_json = serde_json::to_string(path)?;
-        let expected_win_title = serde_json::to_string(self.tree_window_title.as_deref().unwrap_or(""))?;
-        let expected_role = serde_json::to_string(&node.role)?;
-        let expected_name = serde_json::to_string(&node.name)?;
-        let script = format!(
-            r#"
-const se = Application("System Events");
-const procs = se.applicationProcesses.whose({{ unixId: {pid} }})();
-if (!procs.length) throw new Error("target process no longer running");
-const wins = procs[0].windows();
-if ({win_idx} >= wins.length) throw new Error("target window no longer open");
-let el = wins[{win_idx}];
-let liveWinTitle = "";
-try {{ liveWinTitle = String(el.name() || ""); }} catch (e) {{}}
-if ({expected_win_title} && liveWinTitle !== {expected_win_title}) {{
-  throw new Error("window order or title changed; re-run tree");
-}}
-for (const idx of {path_json}) {{
-  const kids = el.uiElements();
-  if (idx >= kids.length) throw new Error("UI element path changed; re-run tree");
-  el = kids[idx];
-}}
-let liveRole = "element", liveName = "";
-try {{ liveRole = String(el.role() || "element").replace(/^AX/, "").toLowerCase(); }} catch (e) {{}}
-try {{ liveName = String(el.title() || el.description() || el.name() || ""); }} catch (e) {{}}
-if (liveRole !== {expected_role} || ({expected_name} && liveName !== {expected_name})) {{
-  throw new Error("UI element changed at path (expected " + {expected_role} + " " + {expected_name} + ", got " + liveRole + " " + liveName + "); re-run tree");
-}}
-{action_js}
-"#
-        );
-        Self::run_jxa(&script)
     }
 }
 
@@ -292,12 +624,10 @@ impl Platform for Mac {
                 let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
                 let start = Instant::now();
                 loop {
-                    if let Ok((nodes, _)) = self.tree(win, pid, 8, 300, true)
-                        && let Some(found) = nodes.into_iter().find(|n| {
-                            n.name.to_lowercase().contains(&text)
-                                || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
-                        })
-                    {
+                    let (nodes, _) = self.tree(win, pid, 8, 300, true)?;
+                    if let Some(found) = nodes.into_iter().find(|n| {
+                        n.name.to_lowercase().contains(&text) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
+                    }) {
                         // Make the returned id actionable right away.
                         self.commit_staged(found.id)?;
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
@@ -305,124 +635,69 @@ impl Platform for Mac {
                     if start.elapsed() >= timeout {
                         bail!("timed out waiting for `{text}`");
                     }
-                    std::thread::sleep(Duration::from_millis(300));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            "invoke" => {
-                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
-                // Perform native AXPress / AX click on the resolved node. If the UI tree changed,
-                // surface the error immediately instead of silently clicking stale coordinates.
-                let res = self.perform_ax_on_node(
-                    id,
-                    r#"
-try {
-  el.actions.byName("AXPress").perform();
-  "ax_press";
-} catch (e1) {
-  try {
-    el.click();
-    "ax_click";
-  } catch (e2) {
-    let pos = [0, 0], sz = [0, 0];
-    try { pos = el.position(); sz = el.size(); } catch (e3) {}
-    JSON.stringify({ fallback: [ (pos[0] + sz[0] / 2) | 0, (pos[1] + sz[1] / 2) | 0 ] });
-  }
-}
-"#,
-                )?;
-                if let Ok(v) = serde_json::from_str::<Value>(&res)
-                    && let Some(arr) = v.get("fallback").and_then(Value::as_array)
-                    && arr.len() == 2
-                {
-                    let (x, y) = (arr[0].as_i64().unwrap_or(0) as i32, arr[1].as_i64().unwrap_or(0) as i32);
-                    let script = format!(
-                        r#"ObjC.import('CoreGraphics');
-const p = {{x: {x}, y: {y}}};
-const down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p, $.kCGMouseButtonLeft);
-const up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p, $.kCGMouseButtonLeft);
-$.CGEventPost($.kCGHIDEventTap, down);
-$.CGEventPost($.kCGHIDEventTap, up);"#
-                    );
-                    Self::run_jxa(&script)?;
-                    return Ok(json!({ "ok": format!("clicked live bounds ({x}, {y})") }));
+            "invoke" | "toggle" | "select" => {
+                let (id, el, node) = self.el(p)?;
+                if method == "toggle" && !node.actions.iter().any(|a| a == "toggle") {
+                    bail!("element #{id} is a {}, not something that toggles", node.role);
                 }
-                Ok(json!({ "ok": format!("invoked #{id} ({res})") }))
+                el.perform("AXPress")?;
+                if method == "toggle" {
+                    let on = el.attr("AXValue").is_some_and(|v| v.truthy());
+                    return Ok(json!({ "ok": format!("toggled #{id} {}", if on { "on" } else { "off" }) }));
+                }
+                Ok(json!({ "ok": format!("invoked #{id}") }))
+            }
+            "focus" => {
+                let (id, el, _) = self.el(p)?;
+                self.focus(el)?;
+                Ok(json!({ "ok": format!("focused #{id}") }))
             }
             "click" => {
-                let (x, y) = if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let n = self.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
-                    (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2)
+                ensure_trusted()?;
+                let (x, y) = if p.get("id").is_some() {
+                    // Use the live position: the window may have moved since `tree`.
+                    let (_, el, _) = self.el(p)?;
+                    let r = el.rect();
+                    (r[0] + r[2] / 2, r[1] + r[3] / 2)
                 } else {
                     (
                         p.get("x").and_then(Value::as_i64).context("missing id or x/y")? as i32,
                         p.get("y").and_then(Value::as_i64).context("missing id or x/y")? as i32,
                     )
                 };
-                if Command::new("cliclick").arg(format!("c:{x},{y}")).status().is_ok_and(|s| s.success()) {
-                    return Ok(json!({ "ok": format!("clicked ({x}, {y})") }));
-                }
-                let script = format!(
-                    r#"ObjC.import('CoreGraphics');
-const p = {{x: {x}, y: {y}}};
-const down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p, $.kCGMouseButtonLeft);
-const up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p, $.kCGMouseButtonLeft);
-$.CGEventPost($.kCGHIDEventTap, down);
-$.CGEventPost($.kCGHIDEventTap, up);"#
-                );
-                Self::run_jxa(&script)?;
+                post_mouse(x, y, p.get("button").and_then(Value::as_str) == Some("right"));
                 Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
             }
             "set_value" => {
-                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                let (id, el, _) = self.el(p)?;
                 let text = p.get("value").or_else(|| p.get("text")).and_then(Value::as_str).context("missing value")?;
-                let escaped = serde_json::to_string(text)?;
-                let mode = self.perform_ax_on_node(
-                    id,
-                    &format!(
-                        r#"
-procs[0].frontmost = true;
-try {{ el.focused = true; }} catch (e) {{}}
-try {{
-  el.value = {escaped};
-  "ax_value";
-}} catch (e) {{
-  el.click();
-  se.keystroke("a", {{ using: "command down" }});
-  se.keystroke({escaped});
-  "keystroke_fallback";
-}}
-"#
-                    ),
-                )?;
-                Ok(json!({ "ok": format!("set_value #{id} ({mode})") }))
+                if el.set("AXValue", Cf::str(text).0).is_ok() {
+                    return Ok(json!({ "ok": format!("set_value #{id}") }));
+                }
+                // Not settable through Accessibility: focus it, select all and type over it.
+                self.focus(el)?;
+                post_key(0, 0x0010_0000, None);
+                post_text(text);
+                Ok(json!({ "ok": format!("set_value #{id} (typed)") }))
             }
             "type" => {
+                ensure_trusted()?;
                 let text = p.get("text").or_else(|| p.get("value")).and_then(Value::as_str).context("missing text")?;
-                let escaped = serde_json::to_string(text)?;
-                if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    self.perform_ax_on_node(
-                        id as u32,
-                        "procs[0].frontmost = true; try { el.focused = true; } catch (e) { el.click(); }",
-                    )?;
+                if p.get("id").is_some() {
+                    let (_, el, _) = self.el(p)?;
+                    self.focus(el)?;
                 }
-                Self::run_jxa(&format!(r#"Application("System Events").keystroke({escaped});"#))?;
+                post_text(text);
                 Ok(json!({ "ok": "typed" }))
             }
             "key" => {
+                ensure_trusted()?;
                 let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?.to_lowercase();
-                let code = match keys.as_str() {
-                    "enter" | "return" => 36,
-                    "escape" | "esc" => 53,
-                    "tab" => 48,
-                    "space" => 49,
-                    "backspace" | "delete" => 51,
-                    "up" => 126,
-                    "down" => 125,
-                    "left" => 123,
-                    "right" => 124,
-                    _ => bail!("unsupported key `{keys}` on macOS"),
-                };
-                Self::run_jxa(&format!(r#"Application("System Events").keyCode({code});"#))?;
+                let (code, flags) = parse_keys(&keys)?;
+                post_key(code, flags, None);
                 Ok(json!({ "ok": format!("key {keys}") }))
             }
             "shot" => {
@@ -431,7 +706,7 @@ try {{
                 let mut cmd = Command::new("screencapture");
                 cmd.arg("-x");
                 if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let n = self.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
+                    let n = self.live.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
                     cmd.args(["-R", &format!("{},{},{},{}", n.rect[0], n.rect[1], n.rect[2], n.rect[3])]);
                 } else {
                     let win = p.get("window").and_then(Value::as_str);
@@ -475,13 +750,30 @@ try {{
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                let child = Command::new(cmd)
-                    .args(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .with_context(|| format!("start {cmd}"))?;
+                let spawn = |prog: &str, args: &[String]| {
+                    Command::new(prog)
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                };
+                let child = match spawn(cmd, &args) {
+                    // A bare application name such as `Calculator` is not on PATH: hand it to `open -a`.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cmd.contains('/') => {
+                        let mut open_args = vec!["-a".to_string(), cmd.to_string()];
+                        if !args.is_empty() {
+                            open_args.push("--args".to_string());
+                            open_args.extend(args.iter().cloned());
+                        }
+                        let st = Command::new("open").args(&open_args).stderr(std::process::Stdio::null()).status().context("run open")?;
+                        if !st.success() {
+                            bail!("start {cmd}: no such program or application");
+                        }
+                        return Ok(json!({ "ok": format!("opened application {cmd}") }));
+                    }
+                    r => r.with_context(|| format!("start {cmd}"))?,
+                };
                 Ok(json!({ "pid": child.id() }))
             }
             "kill" => {
@@ -517,5 +809,31 @@ try {{
             }
             _ => bail!("`{method}` is not supported on macOS"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_names_and_modifiers_parse() {
+        assert_eq!(parse_keys("enter").unwrap(), (36, 0));
+        assert_eq!(parse_keys("back").unwrap(), parse_keys("backspace").unwrap());
+        assert_eq!(parse_keys("cmd+a").unwrap(), (0, 0x0010_0000));
+        assert_eq!(parse_keys("ctrl+shift+l").unwrap(), (37, 0x0006_0000));
+        assert_eq!(parse_keys("alt+f4").unwrap(), (118, 0x0008_0000));
+        assert!(parse_keys("cmd").is_err());
+        assert!(parse_keys("hyperkey").is_err());
+    }
+
+    #[test]
+    fn cf_values_convert_to_text() {
+        let s = Cf::str("héllo ✓");
+        assert_eq!(s.text().as_deref(), Some("héllo ✓"));
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        let t = Cf::retained(unsafe { kCFBooleanTrue }).unwrap();
+        assert!(t.truthy());
+        assert!(s.items().is_empty());
     }
 }

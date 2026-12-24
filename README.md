@@ -29,7 +29,7 @@ Playdesk separates **native OS UI automation** (`playdesk`), **in-app instrument
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Yes (UI Automation: `invoke`, `toggle`, `select`, `set_value`) | Yes (`SendInput`) | Yes (PrintWindow / GDI) | Yes (PDH/DXGI + local Probe IPC & HubLogSink) | Yes (remote Windows worker `.exe`) |
 | **Linux** | Yes (AT-SPI: `invoke`, `toggle`, `select`, `set_value`, CI E2E verified) | Yes on X11 (`xdotool`; Wayland planned) | Yes on X11 (`import`/`scrot`; Wayland planned) | Yes (`/proc` + local Probe IPC & HubLogSink) | Yes (local runner + Docker Xvfb lab) |
-| **macOS** | Yes (Accessibility JXA: `AXPress`, `AXValue` `set_value`) | Yes (CGEvent / System Events) | Yes (`screencapture -l <CGWindowID>` / `-R`) | Yes (`ps` + local Probe IPC & HubLogSink) | Yes (remote macOS worker `.app`/`.dmg`) |
+| **macOS** | Yes (native Accessibility API: `AXPress`, `AXValue` `set_value`, toggle) | Yes (CGEvent mouse, keys and Unicode text) | Yes (`screencapture -l <CGWindowID>` / `-R`) | Yes (`ps` + local Probe IPC & HubLogSink) | Yes (remote macOS worker `.app`/`.dmg`) |
 | **Android** | Yes (`uiautomator` XML + persisted CLI node cache) | Yes (`adb input tap` / shell-quoted `text` / `keyevent`) | Yes (`adb exec-out screencap -p`) | `dumpsys meminfo` + `HubLogSink` device log shipping | Yes (local APK + KVM emulator) |
 | **iOS** | Not via OS driver (use Simulator / Hub) | Not via OS driver | Simulator screenshot via macOS Hub worker | `HubLogSink` real-device log & panic shipping | Yes (macOS worker: Simulator + `.ipa`) |
 | **Web (WASM)** | Use Playwright for DOM | Use Playwright | Isolated preview server (`:8081`) | Console / Hub build telemetry | Yes (WASM bundle + isolated preview port) |
@@ -151,7 +151,7 @@ cargo build --release --workspace
 | --- | --- |
 | **Linux** | An X11 desktop session with the accessibility bus (`at-spi2-core`, present on GNOME/KDE desktops). `xdotool` for `click` / `type` / `key`; `imagemagick` (`import`) or `scrot` for `shot`. glibc 2.35+ (Ubuntu 22.04, Debian 12 and newer). The `v0.1.1` binary was built against glibc 2.39 and prints a harmless `GLIBC_2.39 not found` warning on older systems. |
 | **Windows** | Windows 10 or later. `playdesk install` registers a scheduled task that starts the host in your desktop session at logon. |
-| **macOS** | Grant Accessibility (and Screen Recording, for `shot`) to the terminal that runs `playdesk host`, under System Settings → Privacy & Security. |
+| **macOS** | Grant Accessibility (and Screen Recording, for `shot`) to the app that runs `playdesk host` (your terminal, or whatever launched it), under System Settings → Privacy & Security. If the Accessibility entry is hard to find, `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` opens it. |
 | **Android** | `adb` on `PATH` and a device or emulator listed by `adb devices`. No host process is needed. |
 
 `playdesk host` must run **inside** the desktop session it drives, as the same user that will connect (the local channel is named after `$USER`). Started from a bare SSH login it cannot see any window. For a headless Linux box, create a session first:
