@@ -106,6 +106,19 @@ impl Android {
         Ok((nodes, truncated))
     }
 
+    /// Reserve one id for the `windows` node and persist the counter, so a later `tree` in this or
+    /// another process can never hand the same id to an element. Cached elements are kept as is.
+    fn alloc_window_id(&mut self) -> Result<u32> {
+        let _lock = acquire_cache_lock(&self.cache_path)?;
+        let (disk_nodes, disk_next_id) = load_node_cache(&self.cache_path);
+        let id = self.next_id.max(disk_next_id).max(1);
+        self.next_id = id.checked_add(1).unwrap_or(1);
+        let mut nodes: Vec<Node> = disk_nodes.into_values().collect();
+        nodes.sort_by_key(|n| n.id);
+        save_node_cache(&self.cache_path, self.next_id, &nodes)?;
+        Ok(id)
+    }
+
     fn tap_xy(&self, x: i32, y: i32) -> Result<Value> {
         self.adb_text(&["shell", "input", "tap", &x.to_string(), &y.to_string()])?;
         Ok(json!({ "ok": format!("tapped ({x}, {y})") }))
@@ -143,9 +156,7 @@ impl Platform for Android {
         match method {
             "windows" => {
                 let (title, rect) = self.current_activity();
-                let (_, disk_next_id) = load_node_cache(&self.cache_path);
-                let id = self.next_id.max(disk_next_id).max(1);
-                self.next_id = id.checked_add(1).unwrap_or(1);
+                let id = self.alloc_window_id()?;
                 let node = Node {
                     id,
                     depth: 0,
@@ -584,6 +595,33 @@ mod tests {
         let xml = r#"<hierarchy><node class="android.widget.Button" text="DeleteAll" clickable="true" bounds="[0,0][100,50]" /></hierarchy>"#;
         let next_nodes = parse_uiautomator_xml_from(xml, false, drv.next_id.max(reloaded_next));
         assert_eq!(next_nodes[0].id, 80);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn window_id_is_persisted_and_never_reused_by_a_later_tree() {
+        let serial = format!("test-window-id-{}", std::process::id());
+        let path = node_cache_path(Some(&serial));
+        let sample = vec![Node {
+            id: 7,
+            depth: 0,
+            role: "button".into(),
+            name: "Submit".into(),
+            value: None,
+            automation_id: String::new(),
+            rect: [100, 200, 300, 100],
+            states: vec![],
+            actions: vec!["invoke".into()],
+            pid: None,
+        }];
+        save_node_cache(&path, 8, &sample).unwrap();
+        let mut drv = Android::new(Some(serial.clone()));
+        assert_eq!(drv.alloc_window_id().unwrap(), 8);
+        // A fresh process (new driver) sees the reserved id and keeps the cached elements.
+        let other = Android::new(Some(serial));
+        assert_eq!(other.next_id, 9);
+        assert_eq!(other.node_center(7).unwrap(), (250, 250));
+        assert!(other.node_center(8).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
