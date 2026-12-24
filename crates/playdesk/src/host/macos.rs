@@ -364,6 +364,19 @@ fn key_code(k: &str) -> Option<u16> {
     })
 }
 
+/// An element that carries no information of its own: an unnamed container, or an icon-font glyph
+fn is_noise(n: &Node) -> bool {
+    if !n.actions.is_empty() || !n.automation_id.is_empty() || !n.name.is_empty() {
+        return false;
+    }
+    let private_use = |c: char| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
+    match n.role.as_str() {
+        "group" | "unknown" | "element" => n.value.is_none(),
+        "statictext" | "image" => n.value.as_deref().is_none_or(|v| v.chars().all(|c| private_use(c) || c.is_whitespace())),
+        _ => false,
+    }
+}
+
 /// Nodes and live elements of one tree walk, by id
 #[derive(Default)]
 struct Snapshot {
@@ -379,6 +392,8 @@ pub struct Mac {
     next_id: u32,
     /// Result of the last `no_cache` tree, promoted to `live` by `commit_staged`
     staged: Option<Snapshot>,
+    /// Chromium/Electron processes already asked to build their accessibility tree
+    web_ax_enabled: Vec<u32>,
 }
 
 impl Mac {
@@ -388,7 +403,7 @@ impl Mac {
         if let Some(sys) = Cf::owned(unsafe { AXUIElementCreateSystemWide() }) {
             unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.5) };
         }
-        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None })
+        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None, web_ax_enabled: Vec::new() })
     }
 
     fn run_jxa(script: &str) -> Result<String> {
@@ -463,7 +478,9 @@ impl Mac {
             }
             .to_string();
         }
-        let value = el.attr("AXValue").and_then(|v| v.text()).filter(|v| v.len() < 200);
+        let editable = ["textfield", "textarea", "combobox", "searchfield"].iter().any(|r| role.contains(r));
+        // Web content reports an empty value on nearly every element; keep it only where it means something
+        let value = el.attr("AXValue").and_then(|v| v.text()).filter(|v| v.len() < 200 && (editable || !v.is_empty()));
         let toggles = matches!(role.as_str(), "checkbox" | "radiobutton") || subrole == "AXSwitch";
         let mut states = Vec::new();
         if el.attr("AXFocused").is_some_and(|v| v.truthy()) {
@@ -479,7 +496,7 @@ impl Mac {
         if el.action_names().iter().any(|a| a == "AXPress") {
             actions.push(if toggles { "toggle" } else { "invoke" }.to_string());
         }
-        if ["textfield", "textarea", "combobox", "searchfield"].iter().any(|r| role.contains(r)) {
+        if editable {
             actions.push("set_value".to_string());
         }
         Node {
@@ -502,12 +519,20 @@ impl Mac {
         }
         let node = self.describe(&el, depth, pid);
         let kids = if depth < limits.0 { el.attr("AXChildren").map(|c| c.items()).unwrap_or_default() } else { Vec::new() };
-        snap.nodes.insert(node.id, node.clone());
-        snap.els.insert(node.id, el);
-        out.push(node);
+        // Web and Electron apps wrap everything in dozens of anonymous containers and draw icons as
+        // private-use glyphs. Neither tells an agent anything, so leave them out; a container's
+        // children take its place at the same depth.
+        let child_depth = if depth > 0 && is_noise(&node) {
+            depth
+        } else {
+            snap.nodes.insert(node.id, node.clone());
+            snap.els.insert(node.id, el);
+            out.push(node);
+            depth + 1
+        };
         let mut truncated = false;
         for k in kids {
-            truncated |= self.walk(k, depth + 1, limits, None, out, snap);
+            truncated |= self.walk(k, child_depth, limits, None, out, snap);
         }
         truncated
     }
@@ -520,6 +545,7 @@ impl Mac {
         let mut snap = Snapshot::default();
         let mut truncated = false;
         if let Some((wpid, win, _)) = target {
+            self.enable_web_accessibility(wpid);
             snap.pid = Some(wpid);
             truncated = self.walk(win, 0, (max_depth, max_nodes), Some(wpid), &mut nodes, &mut snap);
         }
@@ -530,6 +556,21 @@ impl Mac {
             self.staged = None;
         }
         Ok((nodes, truncated))
+    }
+
+    /// Electron and other Chromium apps expose only an empty shell until an assistive client asks
+    /// for more. `AXManualAccessibility` is that request; other apps reject the attribute.
+    fn enable_web_accessibility(&mut self, pid: u32) {
+        if self.web_ax_enabled.contains(&pid) {
+            return;
+        }
+        self.web_ax_enabled.push(pid);
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        let yes = unsafe { kCFBooleanTrue };
+        if app_element(pid).is_some_and(|app| app.set("AXManualAccessibility", yes).is_ok()) {
+            // The app builds its tree asynchronously after the first request.
+            std::thread::sleep(Duration::from_millis(600));
+        }
     }
 
     /// Promote the staged `no_cache` snapshot, but only if it is the one that holds `id`.
@@ -556,9 +597,18 @@ impl Mac {
         let yes = unsafe { kCFBooleanTrue };
         if let Some(app) = self.live.pid.and_then(app_element) {
             let _ = app.set("AXFrontmost", yes);
+            // Activation is asynchronous. Keys posted before it finishes go to whichever
+            // application is still in front, so wait for it and refuse to type blind.
+            let start = Instant::now();
+            while !app.attr("AXFrontmost").is_some_and(|v| v.truthy()) {
+                if start.elapsed() > Duration::from_millis(2000) {
+                    bail!("could not bring the application to the front, so no keys were sent");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         el.set("AXFocused", yes)?;
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(150));
         Ok(())
     }
 
