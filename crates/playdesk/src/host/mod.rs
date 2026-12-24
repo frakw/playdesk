@@ -162,9 +162,20 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     unsafe {
         let _ = ::windows::Win32::System::Console::FreeConsole();
     }
-    let token = Arc::new(pipe::new_token()?);
     let mut plat = platform(adb_serial)?;
-    let listener = ListenerOptions::new().name(pipe::pipe_name()?).create_sync()?;
+    let listener = match ListenerOptions::new().name(pipe::pipe_name()?).create_sync() {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if interprocess::local_socket::Stream::connect(pipe::pipe_name()?).is_ok() {
+                anyhow::bail!("a playdesk host is already running for {}", pipe::user_name());
+            }
+            // Nobody answers: a host that was killed left its socket file behind (macOS, BSD).
+            ListenerOptions::new().name(pipe::pipe_name()?).try_overwrite(true).create_sync()?
+        }
+        r => r?,
+    };
+    // Only after the name is ours: a second host that fails to bind must not replace the
+    // token the running host's clients are using.
+    let token = Arc::new(pipe::new_token()?);
     eprintln!("playdesk host: listening for {}", pipe::user_name());
 
     let (tx, rx) = mpsc::channel::<HostMsg>();
