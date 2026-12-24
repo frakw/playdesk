@@ -114,6 +114,23 @@ cp crates/playdesk-hub/playdesk-hub.example.toml playdesk-hub.toml
 PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 ```
 
+**各平台需求**
+
+| 平台 | 需求 |
+| :--- | :--- |
+| **Linux** | X11 桌面工作階段與無障礙匯流排（`at-spi2-core`）。`click`／`type`／`key` 需要 `xdotool`，`shot` 需要 `imagemagick` 或 `scrot`。glibc 2.35 以上；`v0.1.1` 的執行檔在較舊的系統上會印出無害的 `GLIBC_2.39 not found` 警告。 |
+| **Windows** | Windows 10 以上。`playdesk install` 會建立排程工作，登入時在桌面工作階段啟動 host。 |
+| **macOS** | 在「系統設定 → 隱私權與安全性」授予執行 `playdesk host` 的終端機「輔助使用」權限，`shot` 另需「螢幕錄製」。 |
+| **Android** | `PATH` 上有 `adb`，且 `adb devices` 看得到裝置。不需要 host。 |
+
+`playdesk host` 必須在要操作的桌面工作階段內、以同一個使用者啟動；從單純的 SSH 登入啟動會看不到任何視窗。預先編譯檔的下載指令與無頭 Linux 的設定方式見 [README.md](README.md#quick-start)。
+
+**已知限制**
+
+- 優先使用 `invoke`／`set`／`toggle`：它們走無障礙介面，不需要可見、已解鎖的桌面。`click`、`type`、`key` 送出的是合成輸入，Windows 在鎖定或中斷連線的工作階段會拒絕。
+- Linux 上的 GTK 4 程式會把所有元素的位置回報為 `0,0`，`click <id>` 會點錯位置，請改用 `invoke` 或 `click --x/--y`。
+- `key` 會送到目前有焦點的控制項，請先執行 `playdesk focus <id>`。
+
 ---
 
 ## 安全性與授權

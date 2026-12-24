@@ -60,6 +60,18 @@ Playdesk Win UIA (headless)     ████████████████
 | **Live FPS & frame timing** | **5.0 ms** median (123 B: FPS, p50/p95/p99, dropped) | CPU/RAM via OS (`proc`, `gpu`) | Cannot measure frame times or memory |
 | **Binary size & attack surface** | **~3.7 MB** CLI / **~2.4 MB** Hub · **0 host TCP ports** | Same binary · local per-user pipe over SSH | Heavy runtime stacks + VNC/RDP/HTTP ports |
 
+### OS accessibility tree vs. screenshot, measured on v0.1.1
+
+Same task (find a control, then activate it), 10 runs per method, release binaries. The screenshot column is capture only: it leaves out the vision model that a real screenshot loop needs to turn pixels into coordinates.
+
+| Target | `tree` capture (median) | `tree` payload | Screenshot capture (median) | Screenshot payload | Task success: `tree` + `invoke` / `shot` + `click` |
+| --- | --- | --- | --- | --- | --- |
+| Linux, GNOME Calculator (Xvfb, AT-SPI) | 1,131 ms | 3.9 KB text | 253 ms | 17.7 KB PNG | 10/10 / 10/10 |
+| Android 14 emulator, Settings (1080×2400) | 3,097 ms | 3.3 KB text | 1,656 ms | 150 KB PNG | 10/10 / 10/10 |
+| Windows 10, Calculator (locked, disconnected RDP session) | 915 ms | 1.5 KB text | 304 ms | 13.1 KB PNG | 10/10 / **0/10** |
+
+What this shows: reading the tree is **slower** than grabbing a PNG (2–4.5×), and the result is **4.5–46× smaller** and already names every control, so no vision step is needed. On a locked or disconnected Windows session, accessibility actions keep working while synthetic input is rejected by the OS.
+
 > **Methodology note**: Capture timings above measure **only** local IPC / UIA inspection time, **not** LLM or VLM model inference time. Token numbers are rough `bytes / 4` estimates on a compact demo window; complex production screens with hundreds of controls produce proportionally larger trees (controllable via `--depth` and `--max`). Vision token estimates follow standard high-detail 1080p image tiling (~1,105–2,000 tokens).
 
 ---
@@ -114,7 +126,18 @@ Playdesk Win UIA (headless)     ████████████████
 
 ### 1. Download prebuilt binary or build from source
 
-Grab `v0.1.1` binaries for Linux, Windows, and macOS Apple Silicon from [GitHub Releases](https://github.com/frakw/playdesk/releases), or build with Rust 1.90+:
+Prebuilt `v0.1.1` binaries for Linux x86_64, Windows x86_64 and macOS Apple Silicon are on [GitHub Releases](https://github.com/frakw/playdesk/releases). On Linux:
+
+```bash
+curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.1/playdesk-linux-x86_64.tar.gz
+curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.1/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar xzf playdesk-linux-x86_64.tar.gz
+sudo install -m 755 playdesk /usr/local/bin/playdesk
+playdesk --version
+```
+
+Or build with Rust 1.90+:
 
 ```bash
 git clone https://github.com/frakw/playdesk.git
@@ -122,11 +145,35 @@ cd playdesk
 cargo build --release --workspace
 ```
 
+**What each platform needs**
+
+| Platform | Requirements |
+| --- | --- |
+| **Linux** | An X11 desktop session with the accessibility bus (`at-spi2-core`, present on GNOME/KDE desktops). `xdotool` for `click` / `type` / `key`; `imagemagick` (`import`) or `scrot` for `shot`. glibc 2.35+ (Ubuntu 22.04, Debian 12 and newer). The `v0.1.1` binary was built against glibc 2.39 and prints a harmless `GLIBC_2.39 not found` warning on older systems. |
+| **Windows** | Windows 10 or later. `playdesk install` registers a scheduled task that starts the host in your desktop session at logon. |
+| **macOS** | Grant Accessibility (and Screen Recording, for `shot`) to the terminal that runs `playdesk host`, under System Settings → Privacy & Security. |
+| **Android** | `adb` on `PATH` and a device or emulator listed by `adb devices`. No host process is needed. |
+
+`playdesk host` must run **inside** the desktop session it drives, as the same user that will connect (the local channel is named after `$USER`). Started from a bare SSH login it cannot see any window. For a headless Linux box, create a session first:
+
+```bash
+sudo apt-get install -y xvfb dbus-x11 at-spi2-core xdotool imagemagick
+Xvfb :99 -screen 0 1280x720x24 &
+export DISPLAY=:99
+dbus-run-session -- sh -c '/usr/libexec/at-spi-bus-launcher --launch-immediately & playdesk host & your-app'
+```
+
 ### 2. Drive Windows, Linux, macOS, or Android with one CLI
 
 ```bash
 # Start host inside the target Windows / Linux / macOS desktop session
 playdesk host
+
+# Drive it from the same machine
+playdesk windows
+playdesk tree --window "Demo"      # prints [id] role "name" for every control
+playdesk invoke 9                  # use an id from the tree you just printed
+playdesk wait "Saved" --window "Demo"
 
 # Drive remotely over plain SSH
 playdesk --ssh my-win-box windows
@@ -140,11 +187,23 @@ playdesk --adb invoke 1
 playdesk --adb shot --out android.png
 ```
 
+Element ids come from the most recent `tree` (or `wait`) and are never reused: an id from an older tree fails with `unknown element id` instead of acting on something else.
+
+**Known limitations**
+
+- **Prefer `invoke` / `set` / `toggle` over `click`.** They go through accessibility and work without a visible, unlocked desktop. `click`, `type` and `key` send synthetic input, which Windows rejects on a locked or disconnected session.
+- **GTK 4 apps on Linux** report every element at position `0,0`, so `click <id>` lands in the wrong place there. Use `invoke`, or `click --x/--y`.
+- **`key` goes to the focused control.** Run `playdesk focus <id>` first.
+
 ### 3. Connect as an MCP Server (Claude Desktop, Cursor, Antigravity)
 
 ```json
 {
   "mcpServers": {
+    "playdesk": {
+      "command": "playdesk",
+      "args": ["mcp"]
+    },
     "playdesk-win": {
       "command": "playdesk",
       "args": ["mcp", "--ssh", "my-win-box"]
@@ -156,6 +215,8 @@ playdesk --adb shot --out android.png
   }
 }
 ```
+
+`playdesk` drives the local desktop (start `playdesk host` there first), `--ssh` a remote one, `--adb` an Android device. In Claude Code the same servers can be added with `claude mcp add playdesk -- playdesk mcp`.
 
 ### 4. Embed `playdesk-probe` in self-drawn GPU apps (GPUI, egui, Skia)
 
