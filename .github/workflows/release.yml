@@ -18,12 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04 # oldest supported runner: keeps the glibc requirement at 2.35
             pkg: playdesk
             bin: playdesk
             asset: playdesk-linux-x86_64.tar.gz
             archive: tar
-          - os: ubuntu-latest
+          - os: ubuntu-22.04 # oldest supported runner: keeps the glibc requirement at 2.35
             pkg: playdesk-hub
             bin: playdesk-hub
             asset: playdesk-hub-linux-x86_64.tar.gz
