@@ -60,17 +60,18 @@ Playdesk Win UIA (headless)     ████████████████
 | **Live FPS & frame timing** | **5.0 ms** median (123 B: FPS, p50/p95/p99, dropped) | CPU/RAM via OS (`proc`, `gpu`) | Cannot measure frame times or memory |
 | **Binary size & attack surface** | **~3.7 MB** CLI / **~2.4 MB** Hub · **0 host TCP ports** | Same binary · local per-user pipe over SSH | Heavy runtime stacks + VNC/RDP/HTTP ports |
 
-### OS accessibility tree vs. screenshot, measured on v0.1.1
+### OS accessibility tree vs. screenshot, measured
 
-Same task (find a control, then activate it), 10 runs per method, release binaries. The screenshot column is capture only: it leaves out the vision model that a real screenshot loop needs to turn pixels into coordinates.
+Same task (find a control, then activate it), 10 runs per method, release builds: v0.1.1 for Linux, Android and Windows, `main` after v0.1.1 for macOS. The screenshot column is capture only: it leaves out the vision model that a real screenshot loop needs to turn pixels into coordinates.
 
 | Target | `tree` capture (median) | `tree` payload | Screenshot capture (median) | Screenshot payload | Task success: `tree` + `invoke` / `shot` + `click` |
 | --- | --- | --- | --- | --- | --- |
 | Linux, GNOME Calculator (Xvfb, AT-SPI) | 1,131 ms | 3.9 KB text | 253 ms | 17.7 KB PNG | 10/10 / 10/10 |
 | Android 14 emulator, Settings (1080×2400) | 3,097 ms | 3.3 KB text | 1,656 ms | 150 KB PNG | 10/10 / 10/10 |
 | Windows 10, Calculator (locked, disconnected RDP session) | 915 ms | 1.5 KB text | 304 ms | 13.1 KB PNG | 10/10 / **0/10** |
+| macOS 27 on Apple M3, small AppKit form (12 elements) | 50 ms | 0.4 KB text | 200 ms | 180 KB PNG | 10/10 / 10/10 |
 
-What this shows: reading the tree is **slower** than grabbing a PNG (2–4.5×), and the result is **4.5–46× smaller** and already names every control, so no vision step is needed. On a locked or disconnected Windows session, accessibility actions keep working while synthetic input is rejected by the OS.
+What this shows: on Linux, Android and Windows reading the tree is **slower** than grabbing a PNG (2–4.5×), and the result is **4.5–46× smaller**; on macOS the tree is both faster (4×) and far smaller. Either way it already names every control, so no vision step is needed. On a locked or disconnected Windows session, accessibility actions keep working while synthetic input is rejected by the OS.
 
 > **Methodology note**: Capture timings above measure **only** local IPC / UIA inspection time, **not** LLM or VLM model inference time. Token numbers are rough `bytes / 4` estimates on a compact demo window; complex production screens with hundreds of controls produce proportionally larger trees (controllable via `--depth` and `--max`). Vision token estimates follow standard high-detail 1080p image tiling (~1,105–2,000 tokens).
 
