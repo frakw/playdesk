@@ -10,7 +10,31 @@ use std::time::{Duration, Instant};
 use uiautomation::UIAutomation;
 use uiautomation::UIElement;
 use uiautomation::UITreeWalker;
+use uiautomation::core::UICacheRequest;
+use uiautomation::types::{TreeScope, UIProperty};
 use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UIScrollItemPattern, UISelectionItemPattern, UITogglePattern, UIValuePattern};
+
+/// Everything `node_cached` reads
+const CACHED: &[UIProperty] = &[
+    UIProperty::Name,
+    UIProperty::AutomationId,
+    UIProperty::ControlType,
+    UIProperty::BoundingRectangle,
+    UIProperty::ProcessId,
+    UIProperty::IsEnabled,
+    UIProperty::HasKeyboardFocus,
+    UIProperty::IsOffscreen,
+    UIProperty::IsInvokePatternAvailable,
+    UIProperty::IsValuePatternAvailable,
+    UIProperty::ValueValue,
+    UIProperty::ValueIsReadOnly,
+    UIProperty::IsTogglePatternAvailable,
+    UIProperty::ToggleToggleState,
+    UIProperty::IsExpandCollapsePatternAvailable,
+    UIProperty::IsSelectionItemPatternAvailable,
+    UIProperty::SelectionItemIsSelected,
+    UIProperty::IsScrollItemPatternAvailable,
+];
 
 mod capture;
 mod input;
@@ -19,6 +43,9 @@ mod perf;
 pub struct Win {
     uia: UIAutomation,
     walker: UITreeWalker,
+    /// Fetches an element's children with every property `node` needs in one cross-process
+    /// call; `None` if the request could not be built, in which case the walker is used
+    kids_request: Option<UICacheRequest>,
     /// Elements from the last `tree` / `windows` call, by id
     cache: HashMap<u32, UIElement>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
@@ -31,7 +58,36 @@ impl Win {
     pub fn new() -> Result<Self> {
         let uia = UIAutomation::new().map_err(|e| anyhow!("UI Automation: {e}"))?;
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
-        Ok(Win { uia, walker, cache: HashMap::new(), next_id: 1, staged: None })
+        let kids_request = Self::children_request(&uia).ok();
+        Ok(Win { uia, walker, kids_request, cache: HashMap::new(), next_id: 1, staged: None })
+    }
+
+    /// A cache request for the control-view children of an element, with the properties in `CACHED`
+    fn children_request(uia: &UIAutomation) -> uiautomation::Result<UICacheRequest> {
+        let req = uia.create_cache_request()?;
+        for prop in CACHED {
+            req.add_property(*prop)?;
+        }
+        req.set_tree_filter(uia.get_control_view_condition()?)?;
+        req.set_tree_scope(TreeScope::Children)?;
+        Ok(req)
+    }
+
+    /// Children of `e` in the control view. The bool says whether they carry cached properties
+    /// (one call for all of them) or came from the walker (one call per child, properties live).
+    fn children(&self, e: &UIElement) -> (Vec<UIElement>, bool) {
+        if let Some(req) = &self.kids_request
+            && let Ok(kids) = e.build_updated_cache(req).and_then(|c| c.get_cached_children())
+        {
+            return (kids, true);
+        }
+        let mut kids = Vec::new();
+        let mut cur = self.walker.get_first_child(e).ok();
+        while let Some(k) = cur {
+            cur = self.walker.get_next_sibling(&k).ok();
+            kids.push(k);
+        }
+        (kids, false)
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -45,15 +101,9 @@ impl Win {
         self.cache.get(&id).with_context(|| format!("no element {id} (run `tree` again; ids last until the next tree)"))
     }
 
-    fn top_windows(&self) -> Result<Vec<UIElement>> {
+    fn top_windows_cached(&self) -> Result<(Vec<UIElement>, bool)> {
         let root = self.uia.get_root_element().map_err(|e| anyhow!("{e}"))?;
-        let mut out = Vec::new();
-        let mut cur = self.walker.get_first_child(&root).ok();
-        while let Some(w) = cur {
-            cur = self.walker.get_next_sibling(&w).ok();
-            out.push(w);
-        }
-        Ok(out)
+        Ok(self.children(&root))
     }
 
     fn find_window(&self, params: &Value) -> Result<UIElement> {
@@ -62,9 +112,14 @@ impl Win {
         if title.is_none() && pid.is_none() {
             bail!("give a window title (part of it) or a pid");
         }
-        for w in self.top_windows()? {
-            let name = w.get_name().unwrap_or_default().to_lowercase();
-            let wpid = w.get_process_id().ok();
+        let (windows, cached) = self.top_windows_cached()?;
+        for w in windows {
+            let (name, wpid) = if cached {
+                (w.get_cached_name(), w.get_cached_process_id().ok().map(|p| p as u32))
+            } else {
+                (w.get_name(), w.get_process_id().ok())
+            };
+            let name = name.unwrap_or_default().to_lowercase();
             if title.as_ref().is_none_or(|t| name.contains(t)) && pid.is_none_or(|p| wpid == Some(p)) {
                 return Ok(w);
             }
@@ -133,6 +188,75 @@ impl Win {
         }
     }
 
+    /// `node`, read from the properties cached by `children_request` instead of one call each
+    fn node_cached(&self, e: &UIElement, id: u32, depth: u16) -> Node {
+        let flag = |p: UIProperty| e.get_cached_property_value(p).ok().and_then(|v| TryInto::<bool>::try_into(v).ok()).unwrap_or(false);
+        let rect = e
+            .get_cached_bounding_rectangle()
+            .map(|r| [r.get_left(), r.get_top(), r.get_width(), r.get_height()])
+            .unwrap_or_default();
+        let mut states = Vec::new();
+        if e.is_cached_enabled().map(|b| !b).unwrap_or(false) {
+            states.push("disabled".into());
+        }
+        if e.has_cached_keyboard_focus().unwrap_or(false) {
+            states.push("focused".into());
+        }
+        if e.is_cached_offscreen().unwrap_or(false) {
+            states.push("offscreen".into());
+        }
+        let mut actions = Vec::new();
+        let mut value = None;
+        if flag(UIProperty::IsInvokePatternAvailable) {
+            actions.push("invoke".into());
+        }
+        if flag(UIProperty::IsValuePatternAvailable) {
+            actions.push("set_value".into());
+            value = e.get_cached_property_value(UIProperty::ValueValue).ok().and_then(|v| TryInto::<String>::try_into(v).ok());
+            if flag(UIProperty::ValueIsReadOnly) {
+                states.push("readonly".into());
+            }
+        }
+        if flag(UIProperty::IsTogglePatternAvailable) {
+            actions.push("toggle".into());
+            let state = e.get_cached_property_value(UIProperty::ToggleToggleState).ok().and_then(|v| TryInto::<i32>::try_into(v).ok());
+            match state {
+                Some(0) => states.push("off".into()),
+                Some(1) => states.push("on".into()),
+                Some(2) => states.push("indeterminate".into()),
+                _ => {}
+            }
+        }
+        if flag(UIProperty::IsExpandCollapsePatternAvailable) {
+            actions.push("expand".into());
+        }
+        if flag(UIProperty::IsSelectionItemPatternAvailable) {
+            actions.push("select".into());
+            if flag(UIProperty::SelectionItemIsSelected) {
+                states.push("selected".into());
+            }
+        }
+        if flag(UIProperty::IsScrollItemPatternAvailable) {
+            actions.push("scroll_into_view".into());
+        }
+        let role = e
+            .get_cached_control_type()
+            .map(|t| format!("{t:?}").to_lowercase())
+            .unwrap_or_else(|_| "unknown".into());
+        Node {
+            id,
+            depth,
+            role,
+            name: e.get_cached_name().unwrap_or_default(),
+            value,
+            automation_id: e.get_cached_automation_id().unwrap_or_default(),
+            rect,
+            states,
+            actions,
+            pid: if depth == 0 { e.get_cached_process_id().ok().map(|p| p as u32) } else { None },
+        }
+    }
+
     fn tree(&mut self, params: &Value) -> Result<Value> {
         let win = self.find_window(params)?;
         let max_depth = params.get("depth").and_then(Value::as_u64).unwrap_or(14) as u16;
@@ -141,27 +265,25 @@ impl Win {
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
         let mut cache = HashMap::new();
         let mut nodes = Vec::new();
-        let mut stack = vec![(win, 0u16)];
+        // The window itself is read live; everything below it arrives with its properties
+        // already cached, one cross-process call per parent instead of about fifteen per element.
+        let mut stack = vec![(win, 0u16, false)];
         let mut truncated = false;
-        while let Some((e, depth)) = stack.pop() {
+        while let Some((e, depth, cached)) = stack.pop() {
             if nodes.len() >= max_nodes {
                 truncated = true;
                 break;
             }
-            if !all && depth > 0 && e.is_offscreen().unwrap_or(false) {
+            let offscreen = if cached { e.is_cached_offscreen() } else { e.is_offscreen() };
+            if !all && depth > 0 && offscreen.unwrap_or(false) {
                 continue;
             }
             let id = self.alloc_id();
-            nodes.push(self.node(&e, id, depth));
+            nodes.push(if cached { self.node_cached(&e, id, depth) } else { self.node(&e, id, depth) });
             if depth < max_depth {
-                let mut kids = Vec::new();
-                let mut cur = self.walker.get_first_child(&e).ok();
-                while let Some(k) = cur {
-                    cur = self.walker.get_next_sibling(&k).ok();
-                    kids.push(k);
-                }
+                let (kids, kids_cached) = self.children(&e);
                 for k in kids.into_iter().rev() {
-                    stack.push((k, depth + 1));
+                    stack.push((k, depth + 1, kids_cached));
                 }
             }
             cache.insert(id, e);
@@ -178,9 +300,10 @@ impl Win {
     fn windows(&mut self) -> Result<Value> {
         self.cache.clear();
         let mut out = Vec::new();
-        for w in self.top_windows()? {
+        let (windows, cached) = self.top_windows_cached()?;
+        for w in windows {
             let id = self.alloc_id();
-            let mut n = self.node(&w, id, 0);
+            let mut n = if cached { self.node_cached(&w, id, 0) } else { self.node(&w, id, 0) };
             n.actions.clear();
             out.push(n);
             self.cache.insert(id, w);
