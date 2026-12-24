@@ -25,7 +25,13 @@ pub struct Lin {
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
     /// Snapshot of the last `no_cache` tree, promoted to `cache`/`rects` by `commit_staged`
-    staged: Option<(HashMap<u32, ObjectRefOwned>, HashMap<u32, [i32; 4]>)>,
+    staged: Option<Snapshot>,
+}
+
+/// Elements and bounding rects of one tree walk, by id
+struct Snapshot {
+    cache: HashMap<u32, ObjectRefOwned>,
+    rects: HashMap<u32, [i32; 4]>,
 }
 
 fn e(err: impl std::fmt::Display) -> anyhow::Error {
@@ -200,7 +206,7 @@ impl Lin {
             cache.insert(id, r);
         }
         if no_cache {
-            self.staged = Some((cache, rects));
+            self.staged = Some(Snapshot { cache, rects });
         } else {
             self.cache = cache;
             self.rects = rects;
@@ -237,9 +243,9 @@ impl Lin {
             "commit_staged" => {
                 let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
                 match self.staged.take() {
-                    Some((cache, rects)) if cache.contains_key(&id) => {
-                        self.cache = cache;
-                        self.rects = rects;
+                    Some(snap) if snap.cache.contains_key(&id) => {
+                        self.cache = snap.cache;
+                        self.rects = snap.rects;
                         Ok(json!({ "ok": true }))
                     }
                     _ => bail!("staged snapshot is gone; run `tree`"),
