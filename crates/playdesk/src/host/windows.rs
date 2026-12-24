@@ -23,13 +23,15 @@ pub struct Win {
     cache: HashMap<u32, UIElement>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
+    /// Snapshot of the last `no_cache` tree, promoted to `cache` by `commit_staged`
+    staged: Option<HashMap<u32, UIElement>>,
 }
 
 impl Win {
     pub fn new() -> Result<Self> {
         let uia = UIAutomation::new().map_err(|e| anyhow!("UI Automation: {e}"))?;
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
-        Ok(Win { uia, walker, cache: HashMap::new(), next_id: 1 })
+        Ok(Win { uia, walker, cache: HashMap::new(), next_id: 1, staged: None })
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -137,9 +139,7 @@ impl Win {
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-        if !no_cache {
-            self.cache.clear();
-        }
+        let mut cache = HashMap::new();
         let mut nodes = Vec::new();
         let mut stack = vec![(win, 0u16)];
         let mut truncated = false;
@@ -164,9 +164,13 @@ impl Win {
                     stack.push((k, depth + 1));
                 }
             }
-            if !no_cache {
-                self.cache.insert(id, e);
-            }
+            cache.insert(id, e);
+        }
+        if no_cache {
+            self.staged = Some(cache);
+        } else {
+            self.cache = cache;
+            self.staged = None;
         }
         Ok(json!({ "nodes": nodes, "truncated": truncated }))
     }
@@ -217,6 +221,16 @@ impl Platform for Win {
         match method {
             "windows" => self.windows(),
             "tree" => self.tree(p),
+            "commit_staged" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                match self.staged.take() {
+                    Some(cache) if cache.contains_key(&id) => {
+                        self.cache = cache;
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => bail!("staged snapshot is gone; run `tree`"),
+                }
+            }
             "wait" => self.wait(p),
             "invoke" => {
                 self.el(p)?.get_pattern::<UIInvokePattern>().map_err(|_| anyhow!("element has no invoke action; try `click`"))?.invoke().map_err(|e| anyhow!("{e}"))?;

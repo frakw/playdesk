@@ -18,6 +18,8 @@ pub struct Android {
     /// Monotonic element ID counter persisted across CLI invocations so stale IDs are never reused
     next_id: u32,
     cache_path: PathBuf,
+    /// Nodes of the last `no_cache` dump, promoted to the live cache by `commit_staged`
+    staged: Option<Vec<Node>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -31,7 +33,7 @@ impl Android {
         let adb_bin = resolve_adb();
         let cache_path = node_cache_path(serial.as_deref());
         let (nodes, next_id) = load_node_cache(&cache_path);
-        Self { adb_bin, serial, nodes, next_id, cache_path }
+        Self { adb_bin, serial, nodes, next_id, cache_path, staged: None }
     }
 
     fn adb_cmd(&self) -> Command {
@@ -96,14 +98,35 @@ impl Android {
         if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
             self.next_id = max_seen.checked_add(1).unwrap_or(1);
         }
-        if !no_cache {
+        if no_cache {
+            // Reserve the ids on disk without touching the cached elements, so another process
+            // cannot hand out the same ids before this snapshot is (maybe) committed.
+            let (disk_nodes, _) = load_node_cache(&self.cache_path);
+            let mut kept: Vec<Node> = disk_nodes.into_values().collect();
+            kept.sort_by_key(|n| n.id);
+            save_node_cache(&self.cache_path, self.next_id, &kept)?;
+            self.staged = Some(nodes.clone());
+        } else {
             self.nodes.clear();
             for n in &nodes {
                 self.nodes.insert(n.id, n.clone());
             }
             save_node_cache(&self.cache_path, self.next_id, &nodes)?;
+            self.staged = None;
         }
         Ok((nodes, truncated))
+    }
+
+    /// Promote the staged `no_cache` dump to the live cache, but only if it holds `id`.
+    fn commit_staged(&mut self, id: u32) -> Result<()> {
+        let Some(nodes) = self.staged.take().filter(|ns| ns.iter().any(|n| n.id == id)) else {
+            bail!("staged snapshot is gone; run `tree`");
+        };
+        let _lock = acquire_cache_lock(&self.cache_path)?;
+        let (_, disk_next_id) = load_node_cache(&self.cache_path);
+        self.next_id = self.next_id.max(disk_next_id);
+        self.nodes = nodes.iter().map(|n| (n.id, n.clone())).collect();
+        save_node_cache(&self.cache_path, self.next_id, &nodes)
     }
 
     /// Reserve one id for the `windows` node and persist the counter, so a later `tree` in this or
@@ -171,6 +194,11 @@ impl Platform for Android {
                 };
                 Ok(json!({ "nodes": [node] }))
             }
+            "commit_staged" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                self.commit_staged(id)?;
+                Ok(json!({ "ok": true }))
+            }
             "tree" => {
                 let max = p.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
@@ -188,10 +216,11 @@ impl Platform for Android {
                 let start = Instant::now();
                 loop {
                     if let Ok((nodes, _)) = self.dump_tree(400, true, true)
-                        && nodes.iter().any(matches_text)
-                        && let Ok((fresh, _)) = self.dump_tree(400, true, false)
-                        && let Some(found) = fresh.into_iter().find(matches_text)
+                        && let Some(found) = nodes.into_iter().find(matches_text)
                     {
+                        // Promote this same dump so the returned id is actionable right away,
+                        // instead of dumping the hierarchy a second time.
+                        self.commit_staged(found.id)?;
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
                     }
                     if start.elapsed() >= timeout {

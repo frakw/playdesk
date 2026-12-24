@@ -121,7 +121,9 @@ impl HostDispatcher {
 
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
         let mut res = dispatch(plat, method, params)?;
-        if matches!(method, "tree" | "windows") && !no_cache {
+        // `commit_staged` promotes the snapshot of an earlier `no_cache` tree to the live cache,
+        // so it advances the generation exactly like a cached `tree`.
+        if (matches!(method, "tree" | "windows") && !no_cache) || method == "commit_staged" {
             self.tree_gen += 1;
             self.conn_gen.insert(conn_id, self.tree_gen);
             if let Some(obj) = res.as_object_mut() {
@@ -215,8 +217,10 @@ fn send_cmd(tx: &mpsc::Sender<HostMsg>, conn_id: u64, method: String, params: Va
 }
 
 /// Non-blocking `wait`: polls `tree` with `no_cache: true` while sleeping on the connection thread
-/// so other clients' caches are never disturbed during waiting. Once a match appears, captures one
-/// fresh cached `tree` snapshot so the returned element `id` and `tree_gen` are immediately actionable.
+/// so other clients' caches are never disturbed during waiting. Once a match appears, the snapshot
+/// of that same poll is promoted to the live cache (`commit_staged`), so the returned element `id`
+/// and `tree_gen` are immediately actionable without walking the tree a second time. If the staged
+/// snapshot is gone (another client polled in between), falls back to one fresh cached `tree`.
 fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value) -> Result<Value> {
     let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
     let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
@@ -237,8 +241,19 @@ fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value
     let start = Instant::now();
     loop {
         if let Ok(v) = send_cmd(tx, conn_id, "tree".into(), poll_params.clone())
-            && v.get("nodes").and_then(Value::as_array).is_some_and(|nodes| nodes.iter().any(matches_text))
-            && let Ok(fresh) = send_cmd(tx, conn_id, "tree".into(), commit_params.clone())
+            && let Some(hit) = v.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
+        {
+            if let Some(hit_id) = hit.get("id").and_then(Value::as_u64)
+                && let Ok(done) = send_cmd(tx, conn_id, "commit_staged".into(), json!({ "id": hit_id }))
+                && let Some(tgen) = done.get("tree_gen").and_then(Value::as_u64)
+            {
+                return Ok(json!({
+                    "node": hit,
+                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                    "tree_gen": tgen,
+                }));
+            }
+            if let Ok(fresh) = send_cmd(tx, conn_id, "tree".into(), commit_params.clone())
             && let Some(found) = fresh.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
         {
             return Ok(json!({
@@ -246,6 +261,7 @@ fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value
                 "elapsed_ms": start.elapsed().as_millis() as u64,
                 "tree_gen": fresh.get("tree_gen").cloned().unwrap_or(Value::Null),
             }));
+            }
         }
         if start.elapsed() >= timeout {
             bail!("timed out waiting for `{text}`");
@@ -310,6 +326,61 @@ mod tests {
             }
             Ok(json!({ "method": method, "calls": self.calls, "params": params }))
         }
+    }
+
+    /// Counts tree walks and can refuse `commit_staged`, to check both `wait` paths.
+    struct CountingPlatform {
+        trees: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        accept_commit: bool,
+    }
+
+    impl Platform for CountingPlatform {
+        fn handle(&mut self, method: &str, _params: &Value) -> Result<Value> {
+            match method {
+                "tree" => {
+                    self.trees.fetch_add(1, Ordering::Relaxed);
+                    Ok(json!({ "nodes": [{ "id": 7, "name": "Save", "value": null }], "truncated": false }))
+                }
+                "commit_staged" if self.accept_commit => Ok(json!({ "ok": true })),
+                "commit_staged" => bail!("staged snapshot is gone; run `tree`"),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    fn wait_with(accept_commit: bool) -> (Value, u64) {
+        let trees = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let trees_w = trees.clone();
+        let worker = std::thread::spawn(move || {
+            let mut plat = CountingPlatform { trees: trees_w, accept_commit };
+            let mut disp = HostDispatcher::new();
+            while let Ok(HostMsg::Cmd(cmd)) = rx.recv() {
+                let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
+                let _ = cmd.reply.send(res);
+            }
+        });
+        let found = run_wait_nonblocking(&tx, 1, &json!({ "text": "save", "timeout_ms": 500 })).unwrap();
+        // The returned id must be usable with the returned generation.
+        let tgen = found["tree_gen"].as_u64().expect("wait returns a tree_gen");
+        send_cmd(&tx, 1, "invoke".into(), json!({ "id": found["node"]["id"], "tree_gen": tgen })).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        (found, trees.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn wait_promotes_the_polled_snapshot_instead_of_walking_the_tree_twice() {
+        let (found, trees) = wait_with(true);
+        assert_eq!(found["node"]["id"], 7);
+        assert_eq!(trees, 1, "one tree walk is enough when the staged snapshot commits");
+    }
+
+    #[test]
+    fn wait_falls_back_to_a_fresh_tree_when_the_staged_snapshot_is_gone() {
+        let (found, trees) = wait_with(false);
+        assert_eq!(found["node"]["id"], 7);
+        assert_eq!(trees, 2, "poll plus one cached tree");
     }
 
     #[test]

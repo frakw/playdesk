@@ -24,6 +24,8 @@ pub struct Lin {
     rects: HashMap<u32, [i32; 4]>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
+    /// Snapshot of the last `no_cache` tree, promoted to `cache`/`rects` by `commit_staged`
+    staged: Option<(HashMap<u32, ObjectRefOwned>, HashMap<u32, [i32; 4]>)>,
 }
 
 fn e(err: impl std::fmt::Display) -> anyhow::Error {
@@ -35,7 +37,7 @@ impl Lin {
         // Toolkits only publish their tree while session accessibility is on
         let _ = pollster::block_on(atspi::connection::set_session_accessibility(true));
         let conn = pollster::block_on(AccessibilityConnection::new()).map_err(|err| anyhow!("AT-SPI bus: {err} (is at-spi2-core running in this session?)"))?;
-        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new(), next_id: 1 })
+        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new(), next_id: 1, staged: None })
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -172,10 +174,8 @@ impl Lin {
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-        if !no_cache {
-            self.cache.clear();
-            self.rects.clear();
-        }
+        let mut cache = HashMap::new();
+        let mut rects = HashMap::new();
         let mut nodes = Vec::new();
         let mut stack = vec![(win, 0u16)];
         let mut truncated = false;
@@ -189,9 +189,7 @@ impl Lin {
             if !all && depth > 0 && !showing {
                 continue;
             }
-            if !no_cache {
-                self.rects.insert(id, node.rect);
-            }
+            rects.insert(id, node.rect);
             nodes.push(node);
             if depth < max_depth
                 && let Ok(p) = self.proxy(&r).await {
@@ -199,9 +197,14 @@ impl Lin {
                         stack.push((k, depth + 1));
                     }
                 }
-            if !no_cache {
-                self.cache.insert(id, r);
-            }
+            cache.insert(id, r);
+        }
+        if no_cache {
+            self.staged = Some((cache, rects));
+        } else {
+            self.cache = cache;
+            self.rects = rects;
+            self.staged = None;
         }
         Ok(json!({ "nodes": nodes, "truncated": truncated }))
     }
@@ -231,6 +234,17 @@ impl Lin {
         match method {
             "windows" => self.windows().await,
             "tree" => self.tree(p).await,
+            "commit_staged" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                match self.staged.take() {
+                    Some((cache, rects)) if cache.contains_key(&id) => {
+                        self.cache = cache;
+                        self.rects = rects;
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => bail!("staged snapshot is gone; run `tree`"),
+                }
+            }
             "wait" => {
                 let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
                 let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));

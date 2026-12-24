@@ -21,6 +21,8 @@ pub struct Mac {
     tree_window_title: Option<String>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
+    /// Raw result of the last `no_cache` tree, promoted to the live cache by `commit_staged`
+    staged: Option<(Value, Vec<Node>)>,
 }
 
 impl Mac {
@@ -32,6 +34,7 @@ impl Mac {
             tree_window_index: None,
             tree_window_title: None,
             next_id: 1,
+            staged: None,
         })
     }
 
@@ -149,24 +152,43 @@ else {{
         if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
             self.next_id = max_seen.checked_add(1).unwrap_or(1);
         }
-        if !no_cache {
-            self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
-            self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
-            self.tree_window_title = v["win_title"].as_str().map(String::from);
-            self.nodes.clear();
-            self.node_paths.clear();
-            for n in &nodes {
-                self.nodes.insert(n.id, n.clone());
-            }
-            if let Some(obj) = v["paths"].as_object() {
-                for (k, arr) in obj {
-                    if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
-                        self.node_paths.insert(id, path);
-                    }
+        if no_cache {
+            self.staged = Some((v, nodes.clone()));
+        } else {
+            self.apply_snapshot(&v, &nodes);
+            self.staged = None;
+        }
+        Ok((nodes, truncated))
+    }
+
+    /// Make one tree result the live cache that element ids resolve against.
+    fn apply_snapshot(&mut self, v: &Value, nodes: &[Node]) {
+        self.tree_pid = v["pid"].as_u64().map(|x| x as u32);
+        self.tree_window_index = v["win_idx"].as_u64().map(|x| x as usize);
+        self.tree_window_title = v["win_title"].as_str().map(String::from);
+        self.nodes.clear();
+        self.node_paths.clear();
+        for n in nodes {
+            self.nodes.insert(n.id, n.clone());
+        }
+        if let Some(obj) = v["paths"].as_object() {
+            for (k, arr) in obj {
+                if let (Ok(id), Ok(path)) = (k.parse::<u32>(), serde_json::from_value::<Vec<usize>>(arr.clone())) {
+                    self.node_paths.insert(id, path);
                 }
             }
         }
-        Ok((nodes, truncated))
+    }
+
+    /// Promote the staged `no_cache` snapshot, but only if it is the one that holds `id`.
+    fn commit_staged(&mut self, id: u32) -> Result<()> {
+        match self.staged.take() {
+            Some((v, nodes)) if nodes.iter().any(|n| n.id == id) => {
+                self.apply_snapshot(&v, &nodes);
+                Ok(())
+            }
+            _ => bail!("staged snapshot is gone; run `tree`"),
+        }
     }
 
     fn resolve_cg_window_id(&self, window: Option<&str>, pid: Option<u32>) -> Option<u32> {
@@ -258,6 +280,11 @@ impl Platform for Mac {
                 let (nodes, truncated) = self.tree(win, pid, depth, max, no_cache)?;
                 Ok(json!({ "nodes": nodes, "truncated": truncated }))
             }
+            "commit_staged" => {
+                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
+                self.commit_staged(id)?;
+                Ok(json!({ "ok": true }))
+            }
             "wait" => {
                 let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
                 let win = p.get("window").and_then(Value::as_str);
@@ -271,6 +298,8 @@ impl Platform for Mac {
                                 || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
                         })
                     {
+                        // Make the returned id actionable right away.
+                        self.commit_staged(found.id)?;
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
                     }
                     if start.elapsed() >= timeout {
