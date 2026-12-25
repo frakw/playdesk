@@ -63,6 +63,8 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, down: u8) -> CFTypeRef;
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, len: usize, text: *const u16);
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
+    fn CGEventSourceCreate(state: i32) -> CFTypeRef;
+    fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CFTypeRef);
 }
 
@@ -249,29 +251,48 @@ fn window_owner_pids() -> Vec<u32> {
     pids
 }
 
+/// An event source with its own modifier state. Events made from the default (null) source
+/// inherit whatever modifiers earlier synthetic events left "held": after one `cmd+s`, every later
+/// click was a Cmd-click and every typed letter a shortcut.
+fn private_source() -> Option<Cf> {
+    // SAFETY: -1 is kCGEventSourceStatePrivate; the result is an owned reference or null
+    Cf::owned(unsafe { CGEventSourceCreate(-1) })
+}
+
 fn post_mouse(x: i32, y: i32, right: bool) {
     let p = CGPoint { x: x as f64, y: y as f64 };
     let (down, up, button) = if right { (3, 4, 1) } else { (1, 2, 0) };
+    let source = private_source();
+    let source_ref = source.as_ref().map_or(std::ptr::null(), |s| s.0);
     for kind in [5, down, up] {
-        // SAFETY: a null source is allowed; the event is owned here and released by `Cf`
-        if let Some(ev) = Cf::owned(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, p, button) }) {
-            // SAFETY: `ev` is a live event; tap 0 is the HID event tap
-            unsafe { CGEventPost(0, ev.0) };
+        // SAFETY: the source is live or null; the event is owned here and released by `Cf`
+        if let Some(ev) = Cf::owned(unsafe { CGEventCreateMouseEvent(source_ref, kind, p, button) }) {
+            // SAFETY: `ev` is a live event; field 1 is the click count, which web content reads
+            // to tell a click from a bare press; tap 0 is the HID event tap
+            unsafe {
+                CGEventSetFlags(ev.0, 0);
+                if kind != 5 {
+                    CGEventSetIntegerValueField(ev.0, 1, 1);
+                }
+                CGEventPost(0, ev.0);
+            }
         }
         std::thread::sleep(Duration::from_millis(15));
     }
 }
 
 fn post_key(code: u16, flags: u64, text: Option<&[u16]>) {
+    let source = private_source();
+    let source_ref = source.as_ref().map_or(std::ptr::null(), |s| s.0);
     for down in [1u8, 0] {
-        // SAFETY: a null source is allowed; the event is owned here and released by `Cf`
-        if let Some(ev) = Cf::owned(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) }) {
+        // SAFETY: the source is live or null; the event is owned here and released by `Cf`
+        if let Some(ev) = Cf::owned(unsafe { CGEventCreateKeyboardEvent(source_ref, code, down) }) {
             // SAFETY: `ev` is a live event, and `text` (when given) outlives the call, which copies it
             unsafe {
+                // Always explicit, so nothing is inherited: the modifiers asked for, or none
+                CGEventSetFlags(ev.0, if text.is_some() { 0 } else { flags });
                 if let Some(t) = text {
                     CGEventKeyboardSetUnicodeString(ev.0, t.len(), t.as_ptr());
-                } else {
-                    CGEventSetFlags(ev.0, flags);
                 }
                 CGEventPost(0, ev.0);
             }
@@ -364,6 +385,18 @@ fn key_code(k: &str) -> Option<u16> {
     })
 }
 
+/// Number of elements under `el`, itself included, counting no further than `cap`
+fn count_elements(el: &Cf, cap: usize) -> usize {
+    let mut n = 1;
+    for k in el.attr("AXChildren").map(|c| c.items()).unwrap_or_default() {
+        if n >= cap {
+            break;
+        }
+        n += count_elements(&k, cap - n);
+    }
+    n
+}
+
 /// An element that carries no information of its own: an unnamed container, or an icon-font glyph
 fn is_noise(n: &Node) -> bool {
     if !n.actions.is_empty() || !n.automation_id.is_empty() || !n.name.is_empty() {
@@ -383,6 +416,8 @@ struct Snapshot {
     nodes: HashMap<u32, Node>,
     els: HashMap<u32, Cf>,
     pid: Option<u32>,
+    /// Id of the window element the walk started from
+    window: Option<u32>,
 }
 
 pub struct Mac {
@@ -468,6 +503,9 @@ impl Mac {
             name = el.attr_text("AXDescription");
         }
         let subrole = el.attr_text("AXSubrole");
+        // A tab is a radio button to macOS; the subrole tells them apart
+        let is_tab = subrole == "AXTabButton";
+        let role = if is_tab { "tab".to_string() } else { role };
         if name.is_empty() {
             // The window's title-bar buttons carry no title, only a subrole
             name = match subrole.as_str() {
@@ -489,8 +527,12 @@ impl Mac {
         if el.attr("AXEnabled").is_some_and(|v| !v.truthy()) {
             states.push("disabled".to_string());
         }
-        if toggles && value.as_deref() == Some("1") {
-            states.push("on".to_string());
+        if value.as_deref() == Some("1") {
+            if is_tab {
+                states.push("selected".to_string());
+            } else if toggles {
+                states.push("on".to_string());
+            }
         }
         let mut actions = Vec::new();
         if el.action_names().iter().any(|a| a == "AXPress") {
@@ -545,9 +587,10 @@ impl Mac {
         let mut snap = Snapshot::default();
         let mut truncated = false;
         if let Some((wpid, win, _)) = target {
-            self.enable_web_accessibility(wpid);
+            self.enable_web_accessibility(wpid, &win);
             snap.pid = Some(wpid);
             truncated = self.walk(win, 0, (max_depth, max_nodes), Some(wpid), &mut nodes, &mut snap);
+            snap.window = nodes.first().map(|n| n.id);
         }
         if no_cache {
             self.staged = Some(snap);
@@ -560,16 +603,32 @@ impl Mac {
 
     /// Electron and other Chromium apps expose only an empty shell until an assistive client asks
     /// for more. `AXManualAccessibility` is that request; other apps reject the attribute.
-    fn enable_web_accessibility(&mut self, pid: u32) {
+    fn enable_web_accessibility(&mut self, pid: u32, win: &Cf) {
         if self.web_ax_enabled.contains(&pid) {
             return;
         }
-        self.web_ax_enabled.push(pid);
         // SAFETY: kCFBooleanTrue is an immortal constant
         let yes = unsafe { kCFBooleanTrue };
-        if app_element(pid).is_some_and(|app| app.set("AXManualAccessibility", yes).is_ok()) {
-            // The app builds its tree asynchronously after the first request.
-            std::thread::sleep(Duration::from_millis(600));
+        if !app_element(pid).is_some_and(|app| app.set("AXManualAccessibility", yes).is_ok()) {
+            // Not a Chromium app, or one still starting up: ask again on the next read.
+            return;
+        }
+        self.web_ax_enabled.push(pid);
+        // The app builds its tree asynchronously after the first request, over several seconds
+        // for a large window. Reading before it settles returns a shell or half a tree, so wait
+        // until the element count stops growing.
+        let start = Instant::now();
+        let (mut last, mut stable) = (0, 0);
+        while start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(250));
+            let n = count_elements(win, 600);
+            stable = if n == last { stable + 1 } else { 0 };
+            last = n;
+            // Populated and unchanged for half a second. A window that stays tiny costs the
+            // full eight seconds, once per process.
+            if n > 30 && stable >= 2 {
+                break;
+            }
         }
     }
 
@@ -593,8 +652,21 @@ impl Mac {
 
     /// Bring the application of the current tree to the front and focus `el`, so key events reach it
     fn focus(&self, el: &Cf) -> Result<()> {
+        self.activate()?;
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        el.set("AXFocused", unsafe { kCFBooleanTrue })?;
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(())
+    }
+
+    /// Bring the application and window of the current tree to the front. Synthetic mouse and key
+    /// events go to whatever is on top, so they are only sent once this has happened.
+    fn activate(&self) -> Result<()> {
         // SAFETY: kCFBooleanTrue is an immortal constant
         let yes = unsafe { kCFBooleanTrue };
+        if let Some(win) = self.live.window.and_then(|id| self.live.els.get(&id)) {
+            let _ = win.perform("AXRaise");
+        }
         if let Some(app) = self.live.pid.and_then(app_element) {
             let _ = app.set("AXFrontmost", yes);
             // Activation is asynchronous. Keys posted before it finishes go to whichever
@@ -602,13 +674,11 @@ impl Mac {
             let start = Instant::now();
             while !app.attr("AXFrontmost").is_some_and(|v| v.truthy()) {
                 if start.elapsed() > Duration::from_millis(2000) {
-                    bail!("could not bring the application to the front, so no keys were sent");
+                    bail!("could not bring the application to the front, so no input was sent");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        el.set("AXFocused", yes)?;
-        std::thread::sleep(Duration::from_millis(150));
         Ok(())
     }
 
@@ -708,7 +778,10 @@ impl Platform for Mac {
             "click" => {
                 ensure_trusted()?;
                 let (x, y) = if p.get("id").is_some() {
-                    // Use the live position: the window may have moved since `tree`.
+                    // The element is only clickable if its window is on top, and its position
+                    // is read live because the window may have moved since `tree`.
+                    self.activate()?;
+                    std::thread::sleep(Duration::from_millis(120));
                     let (_, el, _) = self.el(p)?;
                     let r = el.rect();
                     (r[0] + r[2] / 2, r[1] + r[3] / 2)
