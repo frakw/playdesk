@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+keywords = ["gpui", "fps", "testing", "profiling", "automation"]
+categories = ["development-tools::profiling", "development-tools::testing", "gui"]
 
 [dependencies]
 anyhow = "1"

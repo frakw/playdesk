@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+keywords = ["build", "dashboard", "cross-platform", "testing"]
+categories = ["development-tools::build-utils", "development-tools::testing"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }

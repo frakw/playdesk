@@ -35,11 +35,11 @@ div()
 ### 2. 安裝並啟動 host
 
 ```bash
-cargo install --git https://github.com/frakw/playdesk playdesk
+cargo install playdesk
 playdesk host    # 在 App 所在的桌面工作階段執行，並保持開著
 ```
 
-macOS 需要把「輔助使用」權限授予你的終端機，Linux 需要 X11 與 `xdotool`，詳見[各平台需求](#platform-requirements)。`v0.1.2` 的下載檔比這份說明舊，沒有 `--then-tree`，也缺少針對 GPUI App 的修正，目前請從原始碼安裝。
+macOS 需要把「輔助使用」權限授予你的終端機，Linux 需要 X11 與 `xdotool`，詳見[各平台需求](#platform-requirements)。那台電腦沒有 Rust 的話，可以改用[下載版](https://github.com/frakw/playdesk/releases/latest)。
 
 ### 3. 自己操作，或交給 AI
 

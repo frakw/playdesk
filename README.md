@@ -35,11 +35,11 @@ An element with no role is invisible to playdesk, and to screen readers: the lab
 ### 2. Install and start the host
 
 ```bash
-cargo install --git https://github.com/frakw/playdesk playdesk
+cargo install playdesk
 playdesk host    # leave it running in the desktop session where your app is
 ```
 
-macOS needs the Accessibility permission for your terminal, and Linux needs X11 and `xdotool`: see [what each platform needs](#platform-requirements). The `v0.1.2` downloads are older than this page and lack `--then-tree` and fixes for GPUI apps, so build from source for now.
+macOS needs the Accessibility permission for your terminal, and Linux needs X11 and `xdotool`: see [what each platform needs](#platform-requirements). No Rust toolchain on that machine? [Download a binary](#quick-start) instead.
 
 ### 3. Drive it, or let your agent do it
 
@@ -194,18 +194,18 @@ Tree read time grows with the number of elements. On Windows, a File Explorer wi
 
 ### 1. Download prebuilt binary or build from source
 
-Prebuilt `v0.1.2` binaries for Linux x86_64, Windows x86_64 and macOS Apple Silicon are on [GitHub Releases](https://github.com/frakw/playdesk/releases). On Linux:
+Prebuilt binaries for Linux x86_64, Windows x86_64 and macOS Apple Silicon are on [GitHub Releases](https://github.com/frakw/playdesk/releases). On Linux:
 
 ```bash
-curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.2/playdesk-linux-x86_64.tar.gz
-curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.2/SHA256SUMS.txt
+curl -sLO https://github.com/frakw/playdesk/releases/latest/download/playdesk-linux-x86_64.tar.gz
+curl -sLO https://github.com/frakw/playdesk/releases/latest/download/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf playdesk-linux-x86_64.tar.gz
 sudo install -m 755 playdesk /usr/local/bin/playdesk
 playdesk --version
 ```
 
-Or build with Rust 1.90+:
+Or build with Rust 1.90+, either with `cargo install playdesk` or from a checkout:
 
 ```bash
 git clone https://github.com/frakw/playdesk.git
@@ -295,6 +295,8 @@ Actions report what happened, not what was asked: `set` succeeds only if the new
 <a id="embed-playdesk-probe"></a>
 
 ### 4. Embed `playdesk-probe` in self-drawn GPU apps (GPUI, egui, Skia)
+
+Add it with `cargo add playdesk-probe`; its [README](crates/playdesk-probe/README.md) covers phones and browsers.
 
 ```rust
 use playdesk_probe::{Probe, ProbeNode};
