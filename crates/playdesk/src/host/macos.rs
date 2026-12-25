@@ -429,6 +429,8 @@ pub struct Mac {
     staged: Option<Snapshot>,
     /// Chromium/Electron processes already asked to build their accessibility tree
     web_ax_enabled: Vec<u32>,
+    /// Processes whose first read has already been given time to fill in
+    settled: Vec<u32>,
 }
 
 impl Mac {
@@ -438,7 +440,7 @@ impl Mac {
         if let Some(sys) = Cf::owned(unsafe { AXUIElementCreateSystemWide() }) {
             unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.5) };
         }
-        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None, web_ax_enabled: Vec::new() })
+        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None, web_ax_enabled: Vec::new(), settled: Vec::new() })
     }
 
     fn run_jxa(script: &str) -> Result<String> {
@@ -588,6 +590,7 @@ impl Mac {
         let mut truncated = false;
         if let Some((wpid, win, _)) = target {
             self.enable_web_accessibility(wpid, &win);
+            self.settle_first_read(wpid, &win);
             snap.pid = Some(wpid);
             truncated = self.walk(win, 0, (max_depth, max_nodes), Some(wpid), &mut nodes, &mut snap);
             snap.window = nodes.first().map(|n| n.id);
@@ -603,6 +606,29 @@ impl Mac {
 
     /// Electron and other Chromium apps expose only an empty shell until an assistive client asks
     /// for more. `AXManualAccessibility` is that request; other apps reject the attribute.
+    /// Frameworks that build their accessibility tree on demand (AccessKit, used by GPUI, egui
+    /// and others) answer the first query with a bare window and fill it in on the next frame.
+    /// The first time a process is read, give a nearly empty window a moment to grow.
+    fn settle_first_read(&mut self, pid: u32, win: &Cf) {
+        if self.settled.contains(&pid) {
+            return;
+        }
+        self.settled.push(pid);
+        let first = count_elements(win, 600);
+        if first > 8 {
+            return;
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1200) {
+            std::thread::sleep(Duration::from_millis(60));
+            if count_elements(win, 600) > first {
+                // Growing: one more frame to finish
+                std::thread::sleep(Duration::from_millis(60));
+                break;
+            }
+        }
+    }
+
     fn enable_web_accessibility(&mut self, pid: u32, win: &Cf) {
         if self.web_ax_enabled.contains(&pid) {
             return;
