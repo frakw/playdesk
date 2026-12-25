@@ -26,6 +26,8 @@ pub struct Lin {
     next_id: u32,
     /// Snapshot of the last `no_cache` tree, promoted to `cache`/`rects` by `commit_staged`
     staged: Option<Snapshot>,
+    /// Bus names of applications whose first read has already been given time to fill in
+    settled: Vec<String>,
 }
 
 /// Elements and bounding rects of one tree walk, by id
@@ -43,7 +45,7 @@ impl Lin {
         // Toolkits only publish their tree while session accessibility is on
         let _ = pollster::block_on(atspi::connection::set_session_accessibility(true));
         let conn = pollster::block_on(AccessibilityConnection::new()).map_err(|err| anyhow!("AT-SPI bus: {err} (is at-spi2-core running in this session?)"))?;
-        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new(), next_id: 1, staged: None })
+        Ok(Lin { conn, cache: HashMap::new(), rects: HashMap::new(), next_id: 1, staged: None, settled: Vec::new() })
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -153,7 +155,12 @@ impl Lin {
                     actions.push("focus".into());
                 }
             }
-        let role = p.get_role_name().await.unwrap_or_else(|_| "unknown".into()).replace(' ', "_");
+        // AccessKit (GPUI, egui and others) implements only the numeric role, not its name
+        let role = match p.get_role_name().await {
+            Ok(n) if !n.is_empty() => n,
+            _ => p.get_role().await.map_or_else(|_| "unknown".to_string(), |r| r.name().to_string()),
+        }
+        .replace(' ', "_");
         let name = p.name().await.unwrap_or_default();
         // Text that only repeats the name adds nothing
         if value.as_deref() == Some(name.as_str()) {
@@ -174,8 +181,25 @@ impl Lin {
         Ok((node, showing))
     }
 
+    /// Frameworks that build their accessibility tree on demand (AccessKit, used by GPUI, egui
+    /// and others) answer the first query with a bare window and fill it in on a later frame.
+    /// The first time an application is read, give an empty window a moment to grow.
+    async fn settle_first_read(&mut self, win: &ObjectRefOwned) {
+        let Some(app) = win.name().map(|n| n.to_string()) else { return };
+        if self.settled.contains(&app) {
+            return;
+        }
+        self.settled.push(app);
+        let Ok(p) = self.proxy(win).await else { return };
+        let start = Instant::now();
+        while self.children(&p).await.is_empty() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+
     async fn tree(&mut self, params: &Value) -> Result<Value> {
         let win = self.find_window(params).await?;
+        self.settle_first_read(&win).await;
         let max_depth = params.get("depth").and_then(Value::as_u64).unwrap_or(14) as u16;
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
