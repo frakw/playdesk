@@ -52,6 +52,10 @@ impl<S> Recent<S> {
         self.0.truncate(KEEP_SNAPSHOTS);
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut S> {
+        self.0.iter_mut()
+    }
+
     /// Look `id` up in every snapshot. The bool says whether it came from the newest one; an
     /// element found in an older one may have been reused for something else in the meantime.
     pub fn find<'a, T>(&'a self, get: impl Fn(&'a S) -> Option<T>) -> Option<(T, bool)> {
@@ -166,6 +170,49 @@ pub fn clip(s: &str) -> String {
     }
 }
 
+/// A tree this small holds a window, its title bar and next to nothing else
+pub const BARE_WINDOW: usize = 8;
+
+/// States of a window that nobody can see. Applications do not draw such a window, and those that
+/// draw everything themselves then stop updating what they tell accessibility clients.
+pub const COVERED: &str = "covered";
+pub const MINIMIZED: &str = "minimized";
+
+/// Whether the windows in front of `rect` hide all of it; rectangles are x, y, width, height
+#[allow(dead_code)]
+pub fn covered(rect: [i32; 4], in_front: &[[i32; 4]]) -> bool {
+    let mut visible = vec![rect];
+    for c in in_front {
+        let (cx2, cy2) = (c[0] + c[2], c[1] + c[3]);
+        visible = visible
+            .into_iter()
+            .flat_map(|[x, y, w, h]| {
+                let (x2, y2) = (x + w, y + h);
+                if c[0] >= x2 || cx2 <= x || c[1] >= y2 || cy2 <= y {
+                    return vec![[x, y, w, h]];
+                }
+                let (top, bottom) = (y.max(c[1]), y2.min(cy2));
+                // What is left above, below, to the left and to the right of the cover
+                [[x, y, w, top - y], [x, bottom, w, y2 - bottom], [x, top, c[0] - x, bottom - top], [cx2, top, x2 - cx2, bottom - top]]
+                    .into_iter()
+                    .filter(|r| r[2] > 0 && r[3] > 0)
+                    .collect()
+            })
+            .collect();
+    }
+    visible.is_empty()
+}
+
+/// What to tell a client whose window cannot be seen, given a tree of it. `id_is_usable`: the
+/// client gets that tree too, and can act on its ids.
+fn unseen_note(tree: &Value, id_is_usable: bool) -> Option<String> {
+    let window = tree["nodes"].get(0)?;
+    let why = window["states"].as_array()?.iter().filter_map(Value::as_str).find(|s| [COVERED, MINIMIZED].contains(s))?;
+    let why = if why == COVERED { "covered by other windows" } else { why };
+    let how = if id_is_usable { format!("`focus` its window element (#{})", window["id"]) } else { "run `tree`, `focus` the window element".to_string() };
+    Some(format!("this window is {why}, so its contents may be missing or out of date; {how} and read it again"))
+}
+
 fn clip_node(node: &mut Value) {
     for key in ["name", "value"] {
         if let Some(Value::String(s)) = node.get_mut(key) {
@@ -220,6 +267,13 @@ pub fn dispatch(plat: &mut dyn Platform, method: &str, params: &Value) -> Result
         && let Some(nodes) = res.get_mut("nodes").and_then(Value::as_array_mut)
     {
         nodes.iter_mut().for_each(clip_node);
+    }
+    // Little more than a title bar, in a window that is not being drawn
+    if method == "tree"
+        && res["nodes"].as_array().is_some_and(|n| n.len() <= BARE_WINDOW)
+        && let Some(note) = unseen_note(&res, true)
+    {
+        res["note"] = json!(note);
     }
     Ok(res)
 }
@@ -370,7 +424,11 @@ fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &st
         last = Some(seen);
     };
     let Some(obj) = res.as_object_mut() else { return Ok(res) };
-    obj.insert("changed".into(), json!(changed));
+    match tree.as_ref().ok().filter(|_| !changed).and_then(|t| unseen_note(t, true)) {
+        // It may well have changed, without showing it
+        Some(note) => obj.insert("note".into(), json!(note)),
+        None => obj.insert("changed".into(), json!(changed)),
+    };
     match tree {
         Ok(mut tree) => {
             tree["nodes"].as_array_mut().into_iter().flatten().for_each(clip_node);
@@ -559,7 +617,10 @@ fn run_wait_nonblocking(tx: &mpsc::Sender<HostCmd>, params: &Value) -> Result<Va
                     let seen = v["nodes"].as_array().map_or(0, Vec::len);
                     bail!("timed out waiting for `{text}` (the window has more elements than the {seen} searched)")
                 }
-                Ok(_) => bail!("timed out waiting for `{text}`"),
+                Ok(v) => match unseen_note(&v, false) {
+                    Some(note) => bail!("timed out waiting for `{text}`: {note}"),
+                    None => bail!("timed out waiting for `{text}`"),
+                },
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -793,6 +854,26 @@ mod tests {
         assert_eq!(pick_window(windows(), "wall"), Some(1));
         assert_eq!(pick_window(windows(), ""), Some(1));
         assert_eq!(pick_window(windows(), "zed"), None);
+    }
+
+    #[test]
+    fn a_window_is_covered_only_when_none_of_it_shows() {
+        let w = [100, 100, 200, 100];
+        assert!(!covered(w, &[]));
+        assert!(covered(w, &[[0, 0, 1000, 1000]]));
+        assert!(covered(w, &[w]));
+        assert!(!covered(w, &[[100, 100, 199, 100]]), "a strip on the right shows");
+        assert!(!covered(w, &[[120, 120, 50, 50]]), "a hole in the middle");
+        assert!(covered(w, &[[0, 0, 200, 500], [200, 0, 500, 500]]), "two windows side by side");
+        assert!(!covered(w, &[[300, 100, 50, 50]]), "next to it");
+    }
+
+    #[test]
+    fn an_empty_tree_of_a_covered_window_says_why() {
+        let tree = |states: Value| json!({ "nodes": [{ "id": 7, "states": states }] });
+        assert_eq!(unseen_note(&tree(json!(["focused"])), true), None);
+        assert!(unseen_note(&tree(json!([COVERED])), true).unwrap().contains("(#7)"));
+        assert!(unseen_note(&tree(json!([MINIMIZED])), false).unwrap().contains("is minimized"));
     }
 
     #[test]

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.4 - 2026-12-26
+
+Fixes a gap that 0.1.3 described wrongly: on macOS, a GPUI window that other windows cover completely still looked empty.
+
+macOS stops drawing a window nobody can see, and an app that draws itself then stops updating what it tells accessibility clients. playdesk cannot make it draw, so now it says so:
+
+- `tree` marks such a window `covered` or `minimized`. If hardly anything can be read, a note says why and what to do: `focus` the window and read it again.
+- `--then-tree` no longer claims `"changed": false` for a window that could not show the change.
+- `wait` gives the same reason when it times out.
+- The first `tree` after `focus` is complete.
+
+playdesk does not bring the window forward by itself, because that would interrupt whoever is using the computer. Part of a window showing is enough.
+
+Windows and Linux keep reading covered windows, but Windows had a similar gap, now fixed: a GPUI window that was minimized when playdesk first saw it stayed empty after it was restored, until the host was restarted. `tree` marks minimized windows there too.
+
 ## 0.1.3 - 2026-12-25
 
 This release is about GPUI apps, and about playdesk telling the truth: an action now reports what happened instead of what was asked.
@@ -8,7 +23,7 @@ This release is about GPUI apps, and about playdesk telling the truth: an action
 
 ### GPUI and other AccessKit apps
 
-- The first `tree` is complete. These apps build their accessibility tree only when asked, so the first read used to show an empty window (macOS, Linux).
+- The first `tree` is complete, as long as part of the window is visible. These apps build their accessibility tree only when asked, so the first read used to show an empty window (macOS, Linux).
 - Element roles are read on Linux instead of `unknown`.
 - `playdesk-probe` runs in browsers (WebAssembly), on Android through `--adb`, and in the iOS Simulator.
 

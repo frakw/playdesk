@@ -1,12 +1,13 @@
 //! Windows host: UI Automation for the tree and semantic actions, SendInput as a fallback,
 //! PrintWindow for captures, PDH / DXGI for process and GPU numbers.
 
-use super::{Platform, Recent, Written, no_window, pick_window, stale, until};
+use super::{BARE_WINDOW, MINIMIZED, Platform, Recent, Written, no_window, pick_window, stale, until};
 use crate::proto::Node;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use ::windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
 use ::windows::core::Interface;
@@ -24,6 +25,7 @@ const CACHED: &[UIProperty] = &[
     UIProperty::ControlType,
     UIProperty::BoundingRectangle,
     UIProperty::ProcessId,
+    UIProperty::NativeWindowHandle,
     UIProperty::IsEnabled,
     UIProperty::HasKeyboardFocus,
     UIProperty::IsOffscreen,
@@ -55,6 +57,9 @@ pub struct Win {
     next_id: u32,
     /// Snapshot of the last `no_cache` tree, promoted to `recent` by `commit_staged`
     staged: Option<Snapshot>,
+    /// By window handle, the ids of elements read while that window was minimized
+    /// (see `forget_minimized`)
+    while_minimized: HashMap<isize, Vec<u32>>,
 }
 
 /// Elements of one tree walk, by id, with what they were at the time
@@ -85,7 +90,7 @@ impl Win {
         let uia = impatient().unwrap_or(uia);
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
         let kids_request = Self::children_request(&uia).ok();
-        Ok(Win { uia, walker, kids_request, recent: Recent::new(), next_id: 1, staged: None })
+        Ok(Win { uia, walker, kids_request, recent: Recent::new(), next_id: 1, staged: None, while_minimized: HashMap::new() })
     }
 
     /// A cache request for the control-view children of an element, with the properties in `CACHED`
@@ -123,6 +128,23 @@ impl Win {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         id
+    }
+
+    fn remember_minimized(&mut self, hwnd: isize, ids: impl Iterator<Item = u32>) {
+        let mut all = self.while_minimized.remove(&hwnd).unwrap_or_default();
+        all.retain(|id| self.recent.find(|snap| snap.get(id)).is_some());
+        all.extend(ids);
+        self.while_minimized.insert(hwnd, all);
+    }
+
+    /// Let go of the elements read while a window was minimized. If that was the first
+    /// anyone read of an AccessKit window, UI Automation keeps answering with its
+    /// title bar only, also after it is restored, for as long as this process holds any of them.
+    fn forget_minimized(&mut self, hwnd: isize) {
+        let ids = self.while_minimized.remove(&hwnd).unwrap_or_default();
+        for snap in self.recent.iter_mut().chain(&mut self.staged) {
+            ids.iter().for_each(|id| drop(snap.remove(id)));
+        }
     }
 
     fn el(&self, params: &Value) -> Result<(u32, &UIElement, &Node)> {
@@ -425,6 +447,8 @@ impl Win {
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+        let hwnd: isize = win.get_native_window_handle().map(Into::into).unwrap_or_default();
+        let minimized = input::minimized(HWND(hwnd as *mut _));
         let mut snap = Snapshot::new();
         let mut nodes = Vec::new();
         let mut hidden = 0;
@@ -453,6 +477,20 @@ impl Win {
             }
             snap.insert(id, (e, node));
         }
+        if minimized {
+            self.remember_minimized(hwnd, snap.keys().copied());
+            if let Some(window) = nodes.first_mut() {
+                window.states.push(MINIMIZED.into());
+            }
+        } else if nodes.len() <= BARE_WINDOW && self.while_minimized.contains_key(&hwnd) {
+            // These hold on to the same outdated state
+            drop((stack, snap));
+            self.forget_minimized(hwnd);
+            // Just restored, it may not have drawn yet
+            let known = nodes.iter().filter(|n: &&Node| n.depth == 1).count();
+            until(Duration::from_millis(1200), || self.children(&self.find_window(params).ok()?).ok().filter(|(kids, _)| kids.len() > known).map(drop));
+            return self.tree(params);
+        }
         if no_cache {
             self.staged = Some(snap);
         } else {
@@ -465,13 +503,22 @@ impl Win {
     fn windows(&mut self) -> Result<Value> {
         let mut snap = Snapshot::new();
         let mut out = Vec::new();
+        let mut minimized = Vec::new();
         let (windows, cached) = self.top_windows_cached()?;
         for w in windows {
             let id = self.alloc_id();
+            let hwnd: isize = if cached { w.get_cached_native_window_handle() } else { w.get_native_window_handle() }.map(Into::into).unwrap_or_default();
+            if input::minimized(HWND(hwnd as *mut _)) {
+                minimized.push(hwnd);
+            }
             let mut n = if cached { self.node_cached(&w, id, 0) } else { self.node(&w, id, 0) };
             n.actions.clear();
             out.push(n.clone());
             snap.insert(id, (w, n));
+        }
+        // Elements fetched together keep each other alive
+        for hwnd in minimized {
+            self.remember_minimized(hwnd, snap.keys().copied());
         }
         self.recent.push(snap);
         Ok(json!({ "nodes": out }))

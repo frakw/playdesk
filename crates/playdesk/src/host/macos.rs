@@ -6,7 +6,7 @@
 //! launched it) in System Settings → Privacy & Security → Accessibility. `shot` additionally
 //! needs Screen Recording.
 
-use crate::host::{Platform, Recent, Written, no_window, pick_window, png_dimensions, stale, until};
+use crate::host::{COVERED, MINIMIZED, Platform, Recent, Written, covered, no_window, pick_window, png_dimensions, stale, until};
 use crate::proto::Node;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -337,6 +337,39 @@ fn window_owner_pids() -> Vec<u32> {
         }
     }
     pids
+}
+
+/// Why nobody can see the window of `pid` at `rect`, if that is so. Applications stop drawing such
+/// a window, and those that draw everything themselves (GPUI) stop updating its elements too.
+fn unseen(pid: u32, win: &Cf) -> Option<&'static str> {
+    if win.attr("AXMinimized").is_some_and(|v| v.truthy()) {
+        return Some(MINIMIZED);
+    }
+    let rect = win.rect().filter(|r| r[2] > 0 && r[3] > 0)?;
+    // SAFETY: option 1 lists the windows on screen, front to back; the result is an owned CFArray
+    let list = Cf::owned(unsafe { CGWindowListCopyWindowInfo(1, 0) })?;
+    let get = |d: &Cf, k: &str| -> Option<f64> {
+        let k = Cf::str(k);
+        // SAFETY: `d` is a CFDictionary and `k` a CFString key
+        Cf::retained(unsafe { CFDictionaryGetValue(d.0, k.0) })?.text()?.parse().ok()
+    };
+    let mut above = Vec::new();
+    for w in list.items() {
+        let bounds = Cf::str("kCGWindowBounds");
+        // SAFETY: `w` is a CFDictionary from the window list and `bounds` a CFString key
+        let Some(b) = Cf::retained(unsafe { CFDictionaryGetValue(w.0, bounds.0) }) else { continue };
+        let [x, y, width, height] = ["X", "Y", "Width", "Height"].map(|k| get(&b, k).unwrap_or_default().round() as i32);
+        let same = [x, y, width, height].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 1);
+        if same && get(&w, "kCGWindowOwnerPID") == Some(f64::from(pid)) {
+            return covered(rect, &above).then_some(COVERED);
+        }
+        // Normal and floating windows. What lies above those (menu bar, Dock, overlays) is
+        // small, or large and mostly transparent.
+        if get(&w, "kCGWindowLayer").is_some_and(|l| (0.0..=3.0).contains(&l)) && get(&w, "kCGWindowAlpha").is_none_or(|a| a >= 1.0) {
+            above.push([x, y, width, height]);
+        }
+    }
+    None
 }
 
 /// An event source with its own modifier state. Events made from the default (null) source
@@ -742,7 +775,11 @@ impl Mac {
         // Only this application's silence counts, not that of others passed on the way here
         UNANSWERED.store(0, Ordering::Relaxed);
         self.enable_web_accessibility(wpid, &win);
-        self.settle_first_read(wpid, &win);
+        let unseen = unseen(wpid, &win);
+        // Nothing appears in a window that is not drawn; wait for it once it can be seen
+        if unseen.is_none() {
+            self.settle_first_read(wpid, &win);
+        }
         walk.start = Instant::now();
         walk.snap.pid = Some(wpid);
         self.walk(win, 0, Some(wpid), None, &mut walk);
@@ -750,6 +787,9 @@ impl Mac {
             bail!("the application (pid {wpid}) is not responding");
         }
         walk.snap.window = walk.nodes.first().map(|n| n.id);
+        if let (Some(why), Some(first)) = (unseen, walk.nodes.first_mut()) {
+            first.states.push(why.to_string());
+        }
         if flag("no_cache") {
             self.staged = Some(walk.snap);
         } else {

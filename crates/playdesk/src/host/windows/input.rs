@@ -17,6 +17,11 @@ fn send(inputs: &[INPUT]) -> Result<()> {
 }
 
 /// How many applications have a visible, titled window that has stopped handling events
+pub fn minimized(hwnd: HWND) -> bool {
+    // SAFETY: accepts any handle, and says no for one that is no longer a window
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
 pub fn hung_apps() -> usize {
     unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the vector passed below, which outlives the enumeration

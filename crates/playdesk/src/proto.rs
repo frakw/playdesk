@@ -95,6 +95,9 @@ pub fn format_reply(v: &Value) -> String {
     if let Some(n) = v["hidden"].as_u64().filter(|n| *n > 0) {
         s.push_str(&format!("… ({n} not in view left out, with their contents; pass all to include them)\n"));
     }
+    if let Some(note) = v["note"].as_str() {
+        s.push_str(&format!("note: {note}\n"));
+    }
     if let Some(tgen) = v["tree_gen"].as_u64() {
         s.push_str(&format!("# tree_gen={tgen}\n"));
     }

@@ -43,6 +43,8 @@ macOS 需要把「輔助使用」權限授予你的終端機，Linux 需要 X11 
 
 ### 3. 自己操作，或交給 AI
 
+在 macOS 上，請讓視窗至少露出一部分：GPUI App 被完全蓋住時會停止更新。發生時 playdesk 會提醒你。
+
 ```bash
 playdesk tree --window "Notes"            # [3] button "Save"
 playdesk --then-tree invoke 3             # 按下去，並印出操作後的視窗
@@ -198,6 +200,7 @@ PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 - 優先使用 `invoke`／`set`／`toggle`：它們走無障礙介面，不需要可見、已解鎖的桌面。`click`、`type`、`key` 送出的是合成輸入，Windows 在鎖定或中斷連線的工作階段會拒絕。
 - Linux 上的 GTK 4 程式會把所有元素的位置回報為 `0,0`，`click <id>` 會點錯位置，請改用 `invoke` 或 `click --x/--y`。
 - `wait` 每次輪詢都會重讀整棵樹，所以在讀取較慢的平台（Linux、Android）上，文字出現後可能要再等一秒以上才會回傳。
+- macOS 上自己繪製畫面的 App（例如 GPUI），視窗被完全蓋住時會停止更新。`tree` 會把該視窗標為 `covered`；請對它執行 `playdesk focus <id>`，或讓視窗露出一部分。
 - macOS 上的 Electron 與 Chromium 程式（以 VS Code 測試）：程式剛啟動後的第一次 `tree` 約需 3 秒，等它建立無障礙樹。VS Code 編輯器裡的文字讀不到；選單、分頁、檔案清單與面板可以。
 - `key` 會送到目前有焦點的控制項；加上 `--window` 可先把指定視窗帶到前面，或先執行 `playdesk focus <id>`。
 - 從下拉選單選項目要分兩步：先 `invoke`（或 `expand`）選單，再 `invoke`（或 `select`）項目；`set` 對它無效。

@@ -43,6 +43,8 @@ macOS needs the Accessibility permission for your terminal, and Linux needs X11 
 
 ### 3. Drive it, or let your agent do it
 
+On macOS, keep at least part of the window visible: a GPUI app stops updating while it is completely covered. playdesk tells you when that happens.
+
 ```bash
 playdesk tree --window "Notes"            # [3] button "Save"
 playdesk --then-tree invoke 3             # press it, and print the window afterwards
@@ -265,6 +267,7 @@ Actions report what happened, not what was asked: `set` succeeds only if the new
 - **Prefer `invoke` / `set` / `toggle` over `click`.** They go through accessibility and work without a visible, unlocked desktop. `click`, `type` and `key` send synthetic input, which Windows rejects on a locked or disconnected session.
 - **GTK 4 apps on Linux** report every element at position `0,0`, so `click <id>` lands in the wrong place there. Use `invoke`, or `click --x/--y`.
 - **`wait` re-reads the whole tree** on every poll, so on a slow tree (Linux, Android) it can return a second or more after the text appeared.
+- **Self-drawn apps on macOS, such as GPUI, stop updating while other windows cover them completely.** `tree` marks the window `covered`; run `playdesk focus <id>` on it, or keep part of it visible.
 - **Electron and Chromium apps on macOS** (tested with VS Code): the first `tree` of a newly started app takes about 3 s while the app builds its accessibility tree. The text inside VS Code's editor is not exposed; menus, tabs, the file list and panels are.
 - **`key` goes to the focused control.** Pass `--window` to bring a window forward first, or run `playdesk focus <id>`.
 - **Choosing from a pop-up list** takes two steps: `invoke` (or `expand`) the list, then `invoke` (or `select`) the item. `set` does not work on it.
