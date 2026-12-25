@@ -37,7 +37,7 @@ impl Response {
 /// One node of an accessibility tree, as sent to clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
-    /// Id valid until the next `tree` call on this host.
+    /// Never reused while the host runs; usable until several newer trees have been read.
     pub id: u32,
     pub depth: u16,
     pub role: String,
@@ -85,9 +85,50 @@ pub fn format_tree(nodes: &[Node]) -> String {
     out
 }
 
+/// A `tree` or `windows` reply as text: the elements, then notes on what is missing from them
+pub fn format_reply(v: &Value) -> String {
+    let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
+    let mut s = format_tree(&nodes);
+    if v["truncated"] == true {
+        s.push_str("… (truncated; raise max or depth to see more)\n");
+    }
+    if let Some(n) = v["hidden"].as_u64().filter(|n| *n > 0) {
+        s.push_str(&format!("… ({n} not in view left out, with their contents; pass all to include them)\n"));
+    }
+    if let Some(tgen) = v["tree_gen"].as_u64() {
+        s.push_str(&format!("# tree_gen={tgen}\n"));
+    }
+    s
+}
+
+/// Any other reply as text. One that came with a tree (`then_tree`) shows that below it.
+pub fn format_result(v: &Value) -> String {
+    let mut head = v.clone();
+    let tree = head.as_object_mut().and_then(|o| {
+        let nodes = o.remove("nodes")?;
+        Some(serde_json::json!({ "nodes": nodes, "truncated": o.remove("truncated"), "hidden": o.remove("hidden"), "tree_gen": o.remove("tree_gen") }))
+    });
+    let head = serde_json::to_string(&head).unwrap_or_default();
+    match tree {
+        Some(tree) => format!("{head}\n{}", format_reply(&tree)),
+        None => head,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_with_a_tree_shows_both() {
+        let v = serde_json::json!({ "ok": "invoked #2", "changed": true, "hidden": 3, "truncated": false, "tree_gen": 9,
+            "nodes": [{ "id": 5, "depth": 0, "role": "window", "name": "Demo", "rect": [0, 0, 8, 6] }] });
+        assert_eq!(
+            format_result(&v),
+            "{\"changed\":true,\"ok\":\"invoked #2\"}\n[5] window \"Demo\" 8x6\n… (3 not in view left out, with their contents; pass all to include them)\n# tree_gen=9\n"
+        );
+        assert_eq!(format_result(&serde_json::json!({ "ok": "typed" })), "{\"ok\":\"typed\"}");
+    }
 
     #[test]
     fn tree_format() {

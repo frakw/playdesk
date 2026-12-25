@@ -10,13 +10,9 @@ use crate::proto::{Request, Response};
 use anyhow::{Context, Result, bail};
 use interprocess::local_socket::{ListenerOptions, prelude::*};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 pub mod android;
@@ -30,6 +26,152 @@ mod windows;
 /// Platform side of the host.
 pub trait Platform {
     fn handle(&mut self, method: &str, params: &Value) -> Result<Value>;
+
+    /// Query the in-app `playdesk-probe` of `app`, running on the machine this platform drives
+    fn probe(&mut self, app: &str, op: &str, params: &Value) -> Result<Value> {
+        playdesk_probe::query_probe(app, op, params.clone())
+    }
+}
+
+/// How many tree snapshots stay usable, so clients that read different windows in turn do not
+/// invalidate each other's element ids
+const KEEP_SNAPSHOTS: usize = 32;
+
+/// The last few tree snapshots, newest first. Element ids are never reused while the host runs,
+/// so an id leads to its own element however many windows have been read since.
+pub struct Recent<S>(VecDeque<S>);
+
+#[allow(dead_code)]
+impl<S> Recent<S> {
+    pub fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    pub fn push(&mut self, snap: S) {
+        self.0.push_front(snap);
+        self.0.truncate(KEEP_SNAPSHOTS);
+    }
+
+    /// Look `id` up in every snapshot. The bool says whether it came from the newest one; an
+    /// element found in an older one may have been reused for something else in the meantime.
+    pub fn find<'a, T>(&'a self, get: impl Fn(&'a S) -> Option<T>) -> Option<(T, bool)> {
+        self.0.iter().enumerate().find_map(|(i, s)| get(s).map(|t| (t, i == 0)))
+    }
+}
+
+/// The window a title asks for: one called exactly that, or else the first that contains it.
+/// `Notes` means the application, even while a browser showing a page about it is in front.
+#[allow(dead_code)]
+pub fn pick_window<T>(windows: impl IntoIterator<Item = (T, String)>, want: &str) -> Option<T> {
+    let want = want.to_lowercase();
+    let mut partial = None;
+    for (window, title) in windows {
+        let title = title.to_lowercase();
+        if want.is_empty() || title == want {
+            return Some(window);
+        }
+        if partial.is_none() && title.contains(&want) {
+            partial = Some(window);
+        }
+    }
+    partial
+}
+
+/// Error for a window that was not found, when `silent` applications did not say what they have
+#[allow(dead_code)]
+pub fn no_window(silent: usize) -> anyhow::Error {
+    if silent == 0 {
+        return anyhow::anyhow!("no matching window (try `playdesk windows`)");
+    }
+    anyhow::anyhow!("no matching window, but {silent} application(s) did not respond when asked for their windows; the one you want may be hanging")
+}
+
+/// Error for an element that is no longer what it was when its id was handed out
+#[allow(dead_code)]
+pub fn stale(id: u32, was: &str) -> anyhow::Error {
+    anyhow::anyhow!("stale element id {id}: it was {was} and has changed since; re-run `tree`")
+}
+
+/// Width and height from the header of a PNG
+#[allow(dead_code)]
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    if png.len() >= 24 && &png[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        return (w, h);
+    }
+    (0, 0)
+}
+
+/// Ask `f` every 20 ms until it answers or `limit` has passed
+#[allow(dead_code)]
+pub fn until<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a field reads after it was written to
+#[allow(dead_code)]
+#[derive(Debug, PartialEq)]
+pub enum Written {
+    Yes,
+    /// Still what it was before: the application ignored the write
+    Unchanged,
+    /// Something else: reformatted, cut short, or mixed with the old text
+    Other(String),
+    /// The field cannot be read back
+    Unreadable,
+}
+
+#[allow(dead_code)]
+impl Written {
+    pub fn judge(want: &str, before: Option<&str>, now: Option<&str>) -> Self {
+        // Line endings, and the newline many editors keep at the end, are not a difference
+        let plain = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n").trim_end_matches('\n').to_string();
+        match now {
+            None => Written::Unreadable,
+            Some(now) if plain(now) == plain(want) => Written::Yes,
+            Some(now) if Some(now) == before => Written::Unchanged,
+            Some(now) => Written::Other(now.to_string()),
+        }
+    }
+
+    /// The reply for `set_value`: only a text that was read back counts as set
+    pub fn reply(self, id: u32) -> Result<Value> {
+        match self {
+            Written::Yes => Ok(json!({ "ok": format!("value of #{id} set") })),
+            Written::Unreadable => Ok(json!({ "ok": format!("text sent to #{id}, which cannot be read back to check"), "verified": false })),
+            Written::Unchanged => bail!("element #{id} did not take the text; its value is unchanged"),
+            Written::Other(now) => bail!("element #{id} now reads {:?} instead of the given text", clip(&now)),
+        }
+    }
+}
+
+/// Longest name or value a tree shows
+const SHOWN_CHARS: usize = 500;
+
+/// Shorten long text for display
+pub fn clip(s: &str) -> String {
+    match s.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+fn clip_node(node: &mut Value) {
+    for key in ["name", "value"] {
+        if let Some(Value::String(s)) = node.get_mut(key) {
+            *s = clip(s);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -63,35 +205,52 @@ fn platform(adb_serial: Option<Option<String>>) -> Result<Box<dyn Platform>> {
 }
 
 /// Dispatch request to either the in-app `playdesk-probe` IPC bridge or the OS `Platform`.
+/// Platforms return names and values in full; a `tree` shows them shortened unless `full_text`.
 pub fn dispatch(plat: &mut dyn Platform, method: &str, params: &Value) -> Result<Value> {
     if let Some(probe_op) = method.strip_prefix("probe_") {
         let app = params
             .get("app")
             .and_then(Value::as_str)
             .context("missing `app` parameter for probe query")?;
-        return playdesk_probe::query_probe(app, probe_op, params.clone());
+        return plat.probe(app, probe_op, params);
     }
-    plat.handle(method, params)
+    let mut res = plat.handle(method, params)?;
+    if method == "tree"
+        && params.get("full_text").and_then(Value::as_bool) != Some(true)
+        && let Some(nodes) = res.get_mut("nodes").and_then(Value::as_array_mut)
+    {
+        nodes.iter_mut().for_each(clip_node);
+    }
+    Ok(res)
 }
 
 struct HostCmd {
-    conn_id: u64,
     method: String,
     params: Value,
     reply: mpsc::SyncSender<Result<Value>>,
 }
 
-/// Tracks tree snapshot generations across concurrent connections so one client refreshing
-/// `tree`/`windows` causes stale `invoke`/`set_value`/etc. calls from another client to fail
-/// loudly instead of acting on the wrong element.
+/// Where the ids of one tree came from
+struct Source {
+    tree_gen: u64,
+    ids: std::ops::RangeInclusive<u64>,
+    /// Parameters that read the same window again; `None` for a list of windows
+    params: Option<Value>,
+}
+
+/// Numbers every tree handed out (`tree_gen`) and remembers the last few. A request made with an
+/// id from an older tree, or from a host that has since restarted, fails loudly instead of acting
+/// on the wrong element.
 struct HostDispatcher {
     tree_gen: u64,
-    conn_gen: HashMap<u64, u64>,
+    recent: Recent<Source>,
+    /// The last `no_cache` tree, which `commit_staged` may turn into a numbered one
+    staged: Option<Source>,
 }
 
 impl HostDispatcher {
     fn new() -> Self {
-        Self { tree_gen: 0, conn_gen: HashMap::new() }
+        Self { tree_gen: 0, recent: Recent::new(), staged: None }
     }
 
     fn needs_fresh_id(method: &str, params: &Value) -> bool {
@@ -102,45 +261,157 @@ impl HostDispatcher {
         }
     }
 
-    fn execute(&mut self, plat: &mut dyn Platform, conn_id: u64, method: &str, params: &Value) -> Result<Value> {
-        if Self::needs_fresh_id(method, params) {
-            if let Some(req_gen) = params.get("tree_gen").and_then(Value::as_u64)
-                && req_gen != self.tree_gen
-            {
-                bail!("stale element id (requested tree_gen {req_gen}, current {}); re-run `tree`", self.tree_gen);
+    /// The ids in a `tree` or `windows` reply, and how to read that window again
+    fn source(method: &str, params: &Value, res: &Value) -> Source {
+        let nodes = res.get("nodes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let ids = || nodes.iter().filter_map(|n| n.get("id").and_then(Value::as_u64));
+        let again = (method == "tree").then(|| {
+            let mut again = params.clone();
+            if let Some(obj) = again.as_object_mut() {
+                obj.remove("no_cache");
+                if let Some(pid) = nodes.first().and_then(|n| n.get("pid")).filter(|p| p.is_u64()) {
+                    obj.insert("pid".into(), pid.clone());
+                }
             }
-            if let Some(&seen_gen) = self.conn_gen.get(&conn_id)
-                && seen_gen != self.tree_gen
-            {
-                bail!(
-                    "stale element id: another client refreshed the UI tree (your gen {seen_gen}, current {}); re-run `tree`",
-                    self.tree_gen
-                );
-            }
+            again
+        });
+        Source { tree_gen: 0, ids: ids().min().unwrap_or(1)..=ids().max().unwrap_or(0), params: again }
+    }
+
+    /// Parameters for the `tree` that shows what an action did: the window it names, or else the
+    /// one its element id came from
+    fn tree_source(&self, params: &Value) -> Result<Value> {
+        if params.get("window").is_some() || params.get("pid").is_some() {
+            return Ok(json!({ "window": params.get("window"), "pid": params.get("pid") }));
+        }
+        let id = params.get("id").and_then(Value::as_u64).context("say which window to show: give `window` or `pid`")?;
+        let found = self.recent.find(|s| s.ids.contains(&id).then_some(s.params.as_ref()));
+        found.and_then(|(p, _)| p).cloned().with_context(|| format!("no element {id}; run `tree` first"))
+    }
+
+    fn execute(&mut self, plat: &mut dyn Platform, method: &str, params: &Value) -> Result<Value> {
+        if method == "tree_source" {
+            return self.tree_source(params);
+        }
+        if Self::needs_fresh_id(method, params)
+            && let Some(req_gen) = params.get("tree_gen").and_then(Value::as_u64)
+            && self.recent.find(|s| (s.tree_gen == req_gen).then_some(())).is_none()
+        {
+            bail!("stale element id (requested tree_gen {req_gen}, current {}); re-run `tree`", self.tree_gen);
         }
 
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
         let mut res = dispatch(plat, method, params)?;
         // `commit_staged` promotes the snapshot of an earlier `no_cache` tree to the live cache,
         // so it advances the generation exactly like a cached `tree`.
-        if (matches!(method, "tree" | "windows") && !no_cache) || method == "commit_staged" {
+        let fresh = match method {
+            "tree" if no_cache => {
+                self.staged = Some(Self::source(method, params, &res));
+                None
+            }
+            "tree" | "windows" => Some(Self::source(method, params, &res)),
+            "commit_staged" => Some(self.staged.take().unwrap_or_else(|| Self::source(method, params, &res))),
+            _ => None,
+        };
+        if let Some(source) = fresh {
             self.tree_gen += 1;
-            self.conn_gen.insert(conn_id, self.tree_gen);
+            self.recent.push(Source { tree_gen: self.tree_gen, ..source });
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("tree_gen".into(), json!(self.tree_gen));
             }
         }
         Ok(res)
     }
-
-    fn forget_conn(&mut self, conn_id: u64) {
-        self.conn_gen.remove(&conn_id);
-    }
 }
 
-enum HostMsg {
-    Cmd(HostCmd),
-    Disconnect(u64),
+/// What a tree shows, without the parts that differ between two readings of the same screen
+fn fingerprint(tree: &Value) -> Vec<Value> {
+    let mut nodes = tree.get("nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+    for obj in nodes.iter_mut().filter_map(Value::as_object_mut) {
+        obj.remove("id");
+        if let Some(states) = obj.get_mut("states").and_then(Value::as_array_mut) {
+            states.retain(|s| s != "focused");
+        }
+    }
+    nodes
+}
+
+/// Run an action, wait for the window to settle, and add its new tree to the reply together with
+/// `changed`: whether anything in it differs from before. An accepted action is not proof that
+/// the application did something. `source` reads the window (see `HostDispatcher::tree_source`).
+fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &str, params: &Value, source: &Value) -> Result<Value> {
+    const NO_CHANGE: Duration = Duration::from_millis(1000);
+    const LIMIT: Duration = Duration::from_millis(3000);
+    let mut read = source.clone();
+    if let Some(obj) = read.as_object_mut() {
+        obj.retain(|_, v| !v.is_null());
+        obj.insert("no_cache".into(), json!(true));
+        obj.insert("full_text".into(), json!(true));
+    }
+    let before = call("tree", read.clone()).ok().map(|t| fingerprint(&t));
+    let mut res = call(method, params.clone())?;
+    let start = Instant::now();
+    let mut last = None;
+    let (tree, changed) = loop {
+        std::thread::sleep(Duration::from_millis(60));
+        let mut now = call("tree", read.clone());
+        // The action may have renamed the window; its process still finds it
+        if now.is_err() && read.get("window").is_some() && read.get("pid").is_some() {
+            let mut by_pid = read.clone();
+            by_pid.as_object_mut().map(|o| o.remove("window"));
+            now = call("tree", by_pid);
+        }
+        let seen = now.as_ref().ok().map(fingerprint);
+        let changed = seen != before;
+        let settled = last.as_ref() == Some(&seen);
+        if (settled && (changed || start.elapsed() >= NO_CHANGE)) || start.elapsed() >= LIMIT {
+            break (now, changed);
+        }
+        last = Some(seen);
+    };
+    let Some(obj) = res.as_object_mut() else { return Ok(res) };
+    obj.insert("changed".into(), json!(changed));
+    match tree {
+        Ok(mut tree) => {
+            tree["nodes"].as_array_mut().into_iter().flatten().for_each(clip_node);
+            let first = tree["nodes"].get(0).map(|n| n["id"].clone());
+            if let Some(id) = first
+                && let Ok(done) = call("commit_staged", json!({ "id": id }))
+                && let Some(tree_gen) = done.get("tree_gen")
+            {
+                obj.insert("tree_gen".into(), tree_gen.clone());
+            }
+            obj.insert("nodes".into(), tree["nodes"].clone());
+            obj.insert("truncated".into(), tree["truncated"].clone());
+            obj.insert("hidden".into(), tree["hidden"].clone());
+        }
+        Err(e) => {
+            obj.insert("tree_error".into(), json!(format!("{e:#}")));
+        }
+    }
+    Ok(res)
+}
+
+/// Whether `method` acts on the desktop, so that there is something to see afterwards
+pub fn is_action(method: &str) -> bool {
+    matches!(
+        method,
+        "invoke" | "toggle" | "select" | "focus" | "set_value" | "expand" | "scroll_into_view" | "click" | "type" | "key"
+    )
+}
+
+/// `dispatch` for a platform used directly instead of through a host: one with a single screen,
+/// which is therefore the one to show for `then_tree`
+pub fn dispatch_action(plat: &mut dyn Platform, method: &str, mut params: Value) -> Result<Value> {
+    if !take_then_tree(&mut params) {
+        return dispatch(plat, method, &params);
+    }
+    act_then_tree(&mut |m, p| dispatch(plat, m, &p), method, &params, &json!({}))
+}
+
+/// Remove and return the `then_tree` option of a request
+fn take_then_tree(params: &mut Value) -> bool {
+    params.as_object_mut().and_then(|o| o.remove("then_tree")).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -183,9 +454,8 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     let token = Arc::new(pipe::new_token()?);
     eprintln!("playdesk host: listening for {}", pipe::user_name());
 
-    let (tx, rx) = mpsc::channel::<HostMsg>();
+    let (tx, rx) = mpsc::channel::<HostCmd>();
     let accept_token = Arc::clone(&token);
-    let next_conn_id = Arc::new(AtomicU64::new(1));
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let conn = match conn {
@@ -197,37 +467,31 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
             };
             let tx_c = tx.clone();
             let tok_c = Arc::clone(&accept_token);
-            let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
-                if let Err(e) = serve_connection(conn, cid, &tok_c, &tx_c) {
+                if let Err(e) = serve_connection(conn, &tok_c, &tx_c) {
                     eprintln!("connection: {e}");
                 }
-                let _ = tx_c.send(HostMsg::Disconnect(cid));
             });
         }
     });
 
     let mut dispatcher = HostDispatcher::new();
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            HostMsg::Cmd(cmd) => {
-                let res = dispatcher.execute(plat.as_mut(), cmd.conn_id, &cmd.method, &cmd.params);
-                let _ = cmd.reply.send(res);
-            }
-            HostMsg::Disconnect(cid) => dispatcher.forget_conn(cid),
-        }
+    // Continue from the clock, so numbers handed out before a restart are not valid again after it
+    dispatcher.tree_gen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 1_000_000);
+    while let Ok(cmd) = rx.recv() {
+        let res = dispatcher.execute(plat.as_mut(), &cmd.method, &cmd.params);
+        let _ = cmd.reply.send(res);
     }
     Ok(())
 }
 
-fn send_cmd(tx: &mpsc::Sender<HostMsg>, conn_id: u64, method: String, params: Value) -> Result<Value> {
+fn send_cmd(tx: &mpsc::Sender<HostCmd>, method: String, params: Value) -> Result<Value> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    tx.send(HostMsg::Cmd(HostCmd {
-        conn_id,
+    tx.send(HostCmd {
         method,
         params,
         reply: reply_tx,
-    }))
+    })
     .map_err(|_| anyhow::anyhow!("host shutting down"))?;
     reply_rx.recv().map_err(|_| anyhow::anyhow!("host worker dropped reply"))?
 }
@@ -237,18 +501,21 @@ fn send_cmd(tx: &mpsc::Sender<HostMsg>, conn_id: u64, method: String, params: Va
 /// of that same poll is promoted to the live cache (`commit_staged`), so the returned element `id`
 /// and `tree_gen` are immediately actionable without walking the tree a second time. If the staged
 /// snapshot is gone (another client polled in between), falls back to one fresh cached `tree`.
-fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value) -> Result<Value> {
+fn run_wait_nonblocking(tx: &mpsc::Sender<HostCmd>, params: &Value) -> Result<Value> {
     let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
     let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
     let mut poll_params = params.clone();
     if let Some(obj) = poll_params.as_object_mut() {
         obj.entry("all".to_string()).or_insert(json!(true));
         obj.insert("no_cache".into(), json!(true));
+        // Match on the whole text, not on the shortened one
+        obj.insert("full_text".into(), json!(true));
     }
     let mut commit_params = params.clone();
     if let Some(obj) = commit_params.as_object_mut() {
         obj.entry("all".to_string()).or_insert(json!(true));
         obj.remove("no_cache");
+        obj.insert("full_text".into(), json!(true));
     }
     let matches_text = |n: &Value| {
         n.get("name").and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&text))
@@ -256,37 +523,50 @@ fn run_wait_nonblocking(tx: &mpsc::Sender<HostMsg>, conn_id: u64, params: &Value
     };
     let start = Instant::now();
     loop {
-        if let Ok(v) = send_cmd(tx, conn_id, "tree".into(), poll_params.clone())
+        let read = send_cmd(tx, "tree".into(), poll_params.clone());
+        if let Ok(v) = &read
             && let Some(hit) = v.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
         {
             if let Some(hit_id) = hit.get("id").and_then(Value::as_u64)
-                && let Ok(done) = send_cmd(tx, conn_id, "commit_staged".into(), json!({ "id": hit_id }))
+                && let Ok(done) = send_cmd(tx, "commit_staged".into(), json!({ "id": hit_id }))
                 && let Some(tgen) = done.get("tree_gen").and_then(Value::as_u64)
             {
+                let mut hit = hit.clone();
+                clip_node(&mut hit);
                 return Ok(json!({
                     "node": hit,
                     "elapsed_ms": start.elapsed().as_millis() as u64,
                     "tree_gen": tgen,
                 }));
             }
-            if let Ok(fresh) = send_cmd(tx, conn_id, "tree".into(), commit_params.clone())
-            && let Some(found) = fresh.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
-        {
-            return Ok(json!({
-                "node": found,
-                "elapsed_ms": start.elapsed().as_millis() as u64,
-                "tree_gen": fresh.get("tree_gen").cloned().unwrap_or(Value::Null),
-            }));
+            if let Ok(fresh) = send_cmd(tx, "tree".into(), commit_params.clone())
+                && let Some(found) = fresh.get("nodes").and_then(Value::as_array).and_then(|nodes| nodes.iter().find(|n| matches_text(n)))
+            {
+                let mut found = found.clone();
+                clip_node(&mut found);
+                return Ok(json!({
+                    "node": found,
+                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                    "tree_gen": fresh.get("tree_gen").cloned().unwrap_or(Value::Null),
+                }));
             }
         }
         if start.elapsed() >= timeout {
-            bail!("timed out waiting for `{text}`");
+            // A window that never appeared or a missing permission is not the same as missing text
+            match read {
+                Err(e) => bail!("timed out waiting for `{text}`: the window could not be read: {e:#}"),
+                Ok(v) if v["truncated"] == true => {
+                    let seen = v["nodes"].as_array().map_or(0, Vec::len);
+                    bail!("timed out waiting for `{text}` (the window has more elements than the {seen} searched)")
+                }
+                Ok(_) => bail!("timed out waiting for `{text}`"),
+            }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn serve_connection(conn: interprocess::local_socket::Stream, conn_id: u64, token: &str, tx: &mpsc::Sender<HostMsg>) -> Result<()> {
+fn serve_connection(conn: interprocess::local_socket::Stream, token: &str, tx: &mpsc::Sender<HostCmd>) -> Result<()> {
     let mut reader = BufReader::new(conn);
     let mut authed = false;
     let mut line = String::new();
@@ -306,14 +586,22 @@ fn serve_connection(conn: interprocess::local_socket::Stream, conn_id: u64, toke
                 }
             }
             Ok(req) if !authed => Response::err(req.id, "say hello with the token first"),
-            Ok(req) if req.method == "wait" => match run_wait_nonblocking(tx, conn_id, &req.params) {
+            Ok(req) if req.method == "wait" => match run_wait_nonblocking(tx, &req.params) {
                 Ok(v) => Response::ok(req.id, v),
                 Err(e) => Response::err(req.id, format!("{e:#}")),
             },
-            Ok(req) => match send_cmd(tx, conn_id, req.method, req.params) {
-                Ok(v) => Response::ok(req.id, v),
-                Err(e) => Response::err(req.id, format!("{e:#}")),
-            },
+            Ok(mut req) => {
+                let res = if take_then_tree(&mut req.params) && is_action(&req.method) {
+                    let mut call = |method: &str, params: Value| send_cmd(tx, method.into(), params);
+                    call("tree_source", req.params.clone()).and_then(|source| act_then_tree(&mut call, &req.method, &req.params, &source))
+                } else {
+                    send_cmd(tx, req.method, req.params)
+                };
+                match res {
+                    Ok(v) => Response::ok(req.id, v),
+                    Err(e) => Response::err(req.id, format!("{e:#}")),
+                }
+            }
         };
         let mut out = serde_json::to_string(&resp)?;
         out.push('\n');
@@ -327,6 +615,7 @@ fn serve_connection(conn: interprocess::local_socket::Stream, conn_id: u64, toke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     struct EchoPlatform {
         calls: u32,
@@ -366,20 +655,20 @@ mod tests {
 
     fn wait_with(accept_commit: bool) -> (Value, u64) {
         let trees = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let (tx, rx) = mpsc::channel::<HostCmd>();
         let trees_w = trees.clone();
         let worker = std::thread::spawn(move || {
             let mut plat = CountingPlatform { trees: trees_w, accept_commit };
             let mut disp = HostDispatcher::new();
-            while let Ok(HostMsg::Cmd(cmd)) = rx.recv() {
-                let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
+            while let Ok(cmd) = rx.recv() {
+                let res = disp.execute(&mut plat, &cmd.method, &cmd.params);
                 let _ = cmd.reply.send(res);
             }
         });
-        let found = run_wait_nonblocking(&tx, 1, &json!({ "text": "save", "timeout_ms": 500 })).unwrap();
+        let found = run_wait_nonblocking(&tx, &json!({ "text": "save", "timeout_ms": 500 })).unwrap();
         // The returned id must be usable with the returned generation.
         let tgen = found["tree_gen"].as_u64().expect("wait returns a tree_gen");
-        send_cmd(&tx, 1, "invoke".into(), json!({ "id": found["node"]["id"], "tree_gen": tgen })).unwrap();
+        send_cmd(&tx, "invoke".into(), json!({ "id": found["node"]["id"], "tree_gen": tgen })).unwrap();
         drop(tx);
         worker.join().unwrap();
         (found, trees.load(Ordering::Relaxed))
@@ -401,18 +690,13 @@ mod tests {
 
     #[test]
     fn host_channel_serves_multiple_concurrent_clients() {
-        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let (tx, rx) = mpsc::channel::<HostCmd>();
         let worker = std::thread::spawn(move || {
             let mut plat = EchoPlatform { calls: 0 };
             let mut disp = HostDispatcher::new();
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    HostMsg::Cmd(cmd) => {
-                        let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
-                        let _ = cmd.reply.send(res);
-                    }
-                    HostMsg::Disconnect(cid) => disp.forget_conn(cid),
-                }
+            while let Ok(cmd) = rx.recv() {
+                let res = disp.execute(&mut plat, &cmd.method, &cmd.params);
+                let _ = cmd.reply.send(res);
             }
         });
 
@@ -420,7 +704,7 @@ mod tests {
         for i in 1..=4u64 {
             let tx_c = tx.clone();
             handles.push(std::thread::spawn(move || {
-                let v = send_cmd(&tx_c, i, "ping".into(), json!({ "client": i })).unwrap();
+                let v = send_cmd(&tx_c, "ping".into(), json!({ "client": i })).unwrap();
                 assert_eq!(v["params"]["client"], i);
             }));
         }
@@ -431,65 +715,177 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// Hands out new ids for every tree, like the real platforms, and shows how often it was poked
+    struct CounterPlatform {
+        next_id: u64,
+        count: u64,
+        works: bool,
+    }
+
+    impl Platform for CounterPlatform {
+        fn handle(&mut self, method: &str, params: &Value) -> Result<Value> {
+            match method {
+                "tree" => {
+                    self.next_id += 2;
+                    let (window, button) = (self.next_id - 1, self.next_id);
+                    Ok(json!({ "nodes": [
+                        { "id": window, "name": params["window"], "pid": 77 },
+                        { "id": button, "name": format!("count {}", self.count), "states": ["focused"] },
+                    ], "truncated": false }))
+                }
+                "invoke" => {
+                    self.count += u64::from(self.works);
+                    Ok(json!({ "ok": "invoked" }))
+                }
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
     #[test]
-    fn stale_tree_gen_rejects_cross_client_invoke() {
-        let mut plat = EchoPlatform { calls: 0 };
+    fn ids_stay_usable_while_other_windows_are_read_and_then_expire() {
+        let mut plat = CounterPlatform { next_id: 0, count: 0, works: true };
         let mut disp = HostDispatcher::new();
-        let t1 = disp.execute(&mut plat, 1, "tree", &json!({})).unwrap();
-        assert_eq!(t1["tree_gen"], 1);
-        // Client 2 refreshes tree on a different window -> tree_gen advances to 2
-        let t2 = disp.execute(&mut plat, 2, "tree", &json!({})).unwrap();
-        assert_eq!(t2["tree_gen"], 2);
-        // Client 1's invoke using stale gen 1 MUST be rejected instead of acting on Client 2's elements
-        let err = disp.execute(&mut plat, 1, "invoke", &json!({ "id": 1 })).unwrap_err();
-        assert!(err.to_string().contains("stale element id"), "{err}");
-        // One-shot CLI connection (conn 99) carrying stale tree_gen 1 is also rejected for expand / scroll_into_view / invoke
+        let first = disp.execute(&mut plat, "tree", &json!({ "window": "A" })).unwrap();
+        let invoke = json!({ "id": first["nodes"][1]["id"], "tree_gen": first["tree_gen"] });
+        for _ in 1..KEEP_SNAPSHOTS {
+            disp.execute(&mut plat, "tree", &json!({ "window": "B" })).unwrap();
+            assert!(disp.execute(&mut plat, "invoke", &invoke).is_ok());
+        }
+        disp.execute(&mut plat, "tree", &json!({ "window": "B" })).unwrap();
         for m in ["invoke", "expand", "scroll_into_view"] {
-            let e = disp.execute(&mut plat, 99, m, &json!({ "id": 1, "tree_gen": 1 })).unwrap_err();
+            let e = disp.execute(&mut plat, m, &invoke).unwrap_err();
             assert!(e.to_string().contains("stale element id"), "{m}: {e}");
         }
-        // Client 2's invoke with fresh gen 2 succeeds
-        assert!(disp.execute(&mut plat, 2, "invoke", &json!({ "id": 1 })).is_ok());
-        assert!(disp.execute(&mut plat, 99, "expand", &json!({ "id": 1, "tree_gen": 2 })).is_ok());
-        assert!(disp.execute(&mut plat, 99, "scroll_into_view", &json!({ "id": 1, "tree_gen": 2 })).is_ok());
+        // A number this host never handed out comes from before it was restarted
+        let e = disp.execute(&mut plat, "invoke", &json!({ "id": 1, "tree_gen": 999 })).unwrap_err();
+        assert!(e.to_string().contains("stale element id"), "{e}");
+    }
+
+    fn invoke_then_tree(works: bool) -> Value {
+        let mut plat = CounterPlatform { next_id: 0, count: 0, works };
+        let mut disp = HostDispatcher::new();
+        let a = disp.execute(&mut plat, "tree", &json!({ "window": "A", "depth": 5 })).unwrap();
+        disp.execute(&mut plat, "tree", &json!({ "window": "B" })).unwrap();
+        let params = json!({ "id": a["nodes"][1]["id"] });
+        let source = disp.execute(&mut plat, "tree_source", &params).unwrap();
+        assert_eq!(source, json!({ "window": "A", "depth": 5, "pid": 77 }), "shows the window the id came from");
+        let mut call = |m: &str, p: Value| disp.execute(&mut plat, m, &p);
+        let res = act_then_tree(&mut call, "invoke", &params, &source).unwrap();
+        assert_eq!(res["ok"], "invoked");
+        // The ids in the reply can be used right away
+        call("invoke", json!({ "id": res["nodes"][1]["id"], "tree_gen": res["tree_gen"] })).unwrap();
+        res
+    }
+
+    #[test]
+    fn an_action_can_return_the_new_tree_and_say_whether_it_did_anything() {
+        let res = invoke_then_tree(true);
+        assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(true), &json!("count 1")));
+        let res = invoke_then_tree(false);
+        assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(false), &json!("count 0")));
+    }
+
+    #[test]
+    fn an_exact_window_title_wins_over_one_that_contains_it() {
+        let windows = || [(1, "Wall · Notes - Edge".to_string()), (2, "Notes".to_string())];
+        assert_eq!(pick_window(windows(), "notes"), Some(2));
+        assert_eq!(pick_window(windows(), "wall"), Some(1));
+        assert_eq!(pick_window(windows(), ""), Some(1));
+        assert_eq!(pick_window(windows(), "zed"), None);
+    }
+
+    #[test]
+    fn a_write_counts_only_when_it_reads_back() {
+        assert_eq!(Written::judge("a\nb", Some("x"), Some("a\r\nb\n")), Written::Yes);
+        assert_eq!(Written::judge("new", Some("old"), Some("old")), Written::Unchanged);
+        assert_eq!(Written::judge("new", Some("old"), Some("oldnew")), Written::Other("oldnew".into()));
+        assert_eq!(Written::judge("new", None, None), Written::Unreadable);
+        assert!(Written::Unchanged.reply(3).is_err());
+        assert!(Written::Other("oldnew".into()).reply(3).unwrap_err().to_string().contains("oldnew"));
+        assert_eq!(Written::Unreadable.reply(3).unwrap()["verified"], false);
+    }
+
+    #[test]
+    fn long_text_is_shortened_by_characters_but_wait_searches_all_of_it() {
+        struct LongText;
+        impl Platform for LongText {
+            fn handle(&mut self, method: &str, _: &Value) -> Result<Value> {
+                Ok(match method {
+                    "tree" => json!({ "nodes": [{ "id": 4, "name": "", "value": format!("{}end", "公告".repeat(400)) }], "truncated": false }),
+                    _ => json!({ "ok": true }),
+                })
+            }
+        }
+        let shown = dispatch(&mut LongText, "tree", &json!({})).unwrap()["nodes"][0]["value"].as_str().unwrap().to_string();
+        assert_eq!((shown.chars().count(), shown.ends_with('…')), (501, true));
+        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let worker = std::thread::spawn(move || {
+            let mut disp = HostDispatcher::new();
+            while let Ok(cmd) = rx.recv() {
+                let _ = cmd.reply.send(disp.execute(&mut LongText, &cmd.method, &cmd.params));
+            }
+        });
+        let found = run_wait_nonblocking(&tx, &json!({ "text": "END", "timeout_ms": 1 })).unwrap();
+        assert_eq!(found["node"]["value"].as_str().unwrap().chars().count(), 501);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wait_says_when_the_window_could_not_be_read() {
+        struct NoPermission;
+        impl Platform for NoPermission {
+            fn handle(&mut self, _: &str, _: &Value) -> Result<Value> {
+                bail!("permission is missing")
+            }
+        }
+        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let worker = std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                let _ = cmd.reply.send(HostDispatcher::new().execute(&mut NoPermission, &cmd.method, &cmd.params));
+            }
+        });
+        let e = run_wait_nonblocking(&tx, &json!({ "text": "x", "timeout_ms": 1 })).unwrap_err();
+        assert!(e.to_string().contains("permission is missing"), "{e}");
+        drop(tx);
+        worker.join().unwrap();
     }
 
     #[test]
     fn nonblocking_wait_does_not_invalidate_other_clients_tree_or_block() {
-        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let (tx, rx) = mpsc::channel::<HostCmd>();
         let worker = std::thread::spawn(move || {
             let mut plat = EchoPlatform { calls: 0 };
             let mut disp = HostDispatcher::new();
-            while let Ok(msg) = rx.recv() {
-                if let HostMsg::Cmd(cmd) = msg {
-                    let res = disp.execute(&mut plat, cmd.conn_id, &cmd.method, &cmd.params);
-                    let _ = cmd.reply.send(res);
-                }
+            while let Ok(cmd) = rx.recv() {
+                let res = disp.execute(&mut plat, &cmd.method, &cmd.params);
+                let _ = cmd.reply.send(res);
             }
         });
 
         let tx_wait = tx.clone();
         let wait_handle = std::thread::spawn(move || {
-            let res = run_wait_nonblocking(&tx_wait, 1, &json!({ "text": "never-exists", "timeout_ms": 900 }));
+            let res = run_wait_nonblocking(&tx_wait, &json!({ "text": "never-exists", "timeout_ms": 900 }));
             assert!(res.is_err());
         });
 
         std::thread::sleep(Duration::from_millis(50));
         // Client 2 runs tree, waits 350ms while Client 1's wait is polling every 250ms, then invokes — must succeed!
-        let t = send_cmd(&tx, 2, "tree".into(), json!({})).unwrap();
+        let t = send_cmd(&tx, "tree".into(), json!({})).unwrap();
         let tgen = t["tree_gen"].as_u64().unwrap();
         std::thread::sleep(Duration::from_millis(350));
-        let inv = send_cmd(&tx, 2, "invoke".into(), json!({ "id": 1, "tree_gen": tgen })).unwrap();
+        let inv = send_cmd(&tx, "invoke".into(), json!({ "id": 1, "tree_gen": tgen })).unwrap();
         assert_eq!(inv["method"], "invoke");
 
         wait_handle.join().unwrap();
 
         // When wait DOES find a node, it commits a fresh snapshot with a valid tree_gen so
         // immediately invoking the returned node id succeeds!
-        let found = run_wait_nonblocking(&tx, 3, &json!({ "text": "Demo Button", "timeout_ms": 500 })).unwrap();
+        let found = run_wait_nonblocking(&tx, &json!({ "text": "Demo Button", "timeout_ms": 500 })).unwrap();
         let found_gen = found["tree_gen"].as_u64().expect("wait must return committed tree_gen");
         let found_id = found["node"]["id"].as_u64().unwrap();
-        let inv2 = send_cmd(&tx, 3, "invoke".into(), json!({ "id": found_id, "tree_gen": found_gen })).unwrap();
+        let inv2 = send_cmd(&tx, "invoke".into(), json!({ "id": found_id, "tree_gen": found_gen })).unwrap();
         assert_eq!(inv2["method"], "invoke");
 
         drop(tx);

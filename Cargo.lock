@@ -1097,9 +1097,11 @@ name = "playdesk"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "async-io",
  "atspi",
  "base64",
  "clap",
+ "futures-lite",
  "getrandom 0.3.4",
  "interprocess",
  "playdesk-probe",

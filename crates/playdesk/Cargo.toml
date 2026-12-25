@@ -23,6 +23,9 @@ atspi = "0.30"
 # same zbus as atspi uses (for the D-Bus daemon proxy: window -> pid)
 zbus = "5.19"
 pollster = "0.4"
+# already used by zbus: a timer, to give up on applications that do not answer
+async-io = "2.6"
+futures-lite = "2.7"
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.26"
@@ -32,11 +35,13 @@ windows = { version = "0.101", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Gdi",
   "Win32_Storage_Xps",
+  "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
+  "Win32_UI_Accessibility",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }

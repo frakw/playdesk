@@ -6,7 +6,7 @@
 //! launched it) in System Settings → Privacy & Security → Accessibility. `shot` additionally
 //! needs Screen Recording.
 
-use crate::host::Platform;
+use crate::host::{Platform, Recent, Written, no_window, pick_window, png_dimensions, stale, until};
 use crate::proto::Node;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 type CFTypeRef = *const c_void;
@@ -26,9 +27,18 @@ struct CGPoint {
     y: f64,
 }
 
+/// Characters of a text, in UTF-16 units
+#[repr(C)]
+struct CFRange {
+    location: isize,
+    length: isize,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
@@ -54,10 +64,13 @@ unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> AXError;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> AXError;
+    fn AXUIElementIsAttributeSettable(el: CFTypeRef, attr: CFTypeRef, out: *mut u8) -> AXError;
     fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFTypeRef, value: CFTypeRef) -> AXError;
     fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementPerformAction(el: CFTypeRef, action: CFTypeRef) -> AXError;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
+    fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
     fn CGEventCreateMouseEvent(source: CFTypeRef, kind: u32, pos: CGPoint, button: u32) -> CFTypeRef;
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, down: u8) -> CFTypeRef;
@@ -71,6 +84,15 @@ unsafe extern "C" {
 const UTF8: u32 = 0x0800_0100;
 const AX_VALUE_POINT: u32 = 1;
 const AX_VALUE_SIZE: u32 = 2;
+const AX_VALUE_RANGE: u32 = 4;
+/// Longest a single request to an application may take
+const ANSWER_SECS: f32 = 1.5;
+/// Longest reading one window may take
+const WALK_LIMIT: Duration = Duration::from_secs(20);
+/// Longest text read from one element
+const MAX_TEXT: usize = 20_000;
+/// Reads that ran into `ANSWER_SECS` since this was last reset
+static UNANSWERED: AtomicU32 = AtomicU32::new(0);
 const CF_NUMBER_DOUBLE: isize = 13;
 const NO_PERMISSION: &str = "macOS Accessibility permission is missing: in System Settings → Privacy & Security → Accessibility, enable the app that runs `playdesk host` (your terminal, or the app that launched it)";
 
@@ -152,9 +174,13 @@ impl Cf {
     fn attr(&self, name: &str) -> Option<Cf> {
         let key = Cf::str(name);
         let mut out: CFTypeRef = std::ptr::null();
+        let start = Instant::now();
         // SAFETY: both arguments are live objects and `out` is a valid place for the result
         let err = unsafe { AXUIElementCopyAttributeValue(self.0, key.0, &mut out) };
         if err != 0 {
+            if err == -25204 && start.elapsed() > Duration::from_secs(1) {
+                UNANSWERED.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         Cf::owned(out)
@@ -165,19 +191,71 @@ impl Cf {
     }
 
     /// An AXValue-wrapped CGPoint or CGSize attribute as two numbers
-    fn attr_pair(&self, name: &str, kind: u32) -> [i32; 2] {
+    fn attr_pair(&self, name: &str, kind: u32) -> Option<[i32; 2]> {
+        let v = self.attr(name)?;
         let mut p = CGPoint::default();
-        if let Some(v) = self.attr(name) {
-            // SAFETY: CGPoint and CGSize are both two f64s; a type mismatch makes the call fail and leave `p` zeroed
-            unsafe { AXValueGetValue(v.0, kind, (&raw mut p).cast()) };
-        }
-        [p.x as i32, p.y as i32]
+        // SAFETY: CGPoint and CGSize are both two f64s; a type mismatch makes the call fail
+        let ok = unsafe { AXValueGetValue(v.0, kind, (&raw mut p).cast()) } != 0;
+        ok.then_some([p.x as i32, p.y as i32])
     }
 
-    fn rect(&self) -> [i32; 4] {
-        let [x, y] = self.attr_pair("AXPosition", AX_VALUE_POINT);
-        let [w, h] = self.attr_pair("AXSize", AX_VALUE_SIZE);
-        [x, y, w, h]
+    fn rect(&self) -> Option<[i32; 4]> {
+        let [x, y] = self.attr_pair("AXPosition", AX_VALUE_POINT)?;
+        let [w, h] = self.attr_pair("AXSize", AX_VALUE_SIZE)?;
+        Some([x, y, w, h])
+    }
+
+    /// The element's text or state, cut at `MAX_TEXT`
+    fn value(&self) -> Option<String> {
+        self.attr("AXValue").and_then(|v| v.text()).map(|mut s| {
+            if let Some((end, _)) = s.char_indices().nth(MAX_TEXT) {
+                s.truncate(end);
+            }
+            s
+        })
+    }
+
+    fn can_set(&self, attr: &str) -> bool {
+        let (key, mut out) = (Cf::str(attr), 0u8);
+        // SAFETY: both arguments are live objects and `out` is a valid place for the result
+        unsafe { AXUIElementIsAttributeSettable(self.0, key.0, &mut out) == 0 && out != 0 }
+    }
+
+    fn same(&self, other: &Cf) -> bool {
+        // SAFETY: both are live CF objects
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+
+    /// The element and everything that contains it, innermost first
+    fn lineage(&self) -> impl Iterator<Item = Cf> {
+        std::iter::successors(Cf::retained(self.0), |e| e.attr("AXParent")).take(64)
+    }
+
+    /// Role, subrole and name
+    fn identity(&self) -> (String, String, String) {
+        let role = self.attr_text("AXRole").trim_start_matches("AX").to_lowercase();
+        let subrole = self.attr_text("AXSubrole");
+        // A tab is a radio button to macOS; the subrole tells them apart
+        let role = match (subrole.as_str(), role.as_str()) {
+            ("AXTabButton", _) => "tab".to_string(),
+            (_, "") => "element".to_string(),
+            _ => role,
+        };
+        let mut name = self.attr_text("AXTitle");
+        if name.is_empty() {
+            name = self.attr_text("AXDescription");
+        }
+        if name.is_empty() {
+            // The window's title-bar buttons carry no title, only a subrole
+            name = match subrole.as_str() {
+                "AXCloseButton" => "close",
+                "AXMinimizeButton" => "minimize",
+                "AXZoomButton" | "AXFullScreenButton" => "zoom",
+                _ => "",
+            }
+            .to_string();
+        }
+        (role, subrole, name)
     }
 
     fn action_names(&self) -> Vec<String> {
@@ -208,7 +286,8 @@ fn ax_result(err: AXError) -> Result<()> {
         -25202 => bail!("the element is gone; re-run `tree`"),
         -25205 | -25206 => bail!("the element does not support this"),
         -25211 => bail!("{NO_PERMISSION}"),
-        -25212 => bail!("the application did not answer in time"),
+        -25204 => bail!("the application did not answer in time (it may be busy or gone); re-run `tree` to see whether this took effect"),
+        -25212 => bail!("the element has no value for this"),
         e => bail!("the application refused (AXError {e})"),
     }
 }
@@ -219,6 +298,15 @@ fn ensure_trusted() -> Result<()> {
         bail!("{NO_PERMISSION}");
     }
     Ok(())
+}
+
+/// Behind the lock screen applications do not show their windows to anyone
+fn screen_locked() -> bool {
+    // SAFETY: no arguments; the result is an owned CFDictionary, or null outside a desktop session
+    let Some(session) = Cf::owned(unsafe { CGSessionCopyCurrentDictionary() }) else { return false };
+    let key = Cf::str("CGSSessionScreenIsLocked");
+    // SAFETY: `session` is a CFDictionary and `key` a CFString
+    Cf::retained(unsafe { CFDictionaryGetValue(session.0, key.0) }).is_some_and(|v| v.truthy())
 }
 
 fn app_element(pid: u32) -> Option<Cf> {
@@ -399,7 +487,8 @@ fn count_elements(el: &Cf, cap: usize) -> usize {
 
 /// An element that carries no information of its own: an unnamed container, or an icon-font glyph
 fn is_noise(n: &Node) -> bool {
-    if !n.actions.is_empty() || !n.automation_id.is_empty() || !n.name.is_empty() {
+    // Web content offers to scroll to every element
+    if n.actions.iter().any(|a| a != "scroll_into_view") || !n.automation_id.is_empty() || !n.name.is_empty() {
         return false;
     }
     let private_use = |c: char| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
@@ -408,6 +497,41 @@ fn is_noise(n: &Node) -> bool {
         "statictext" | "image" => n.value.as_deref().is_none_or(|v| v.chars().all(|c| private_use(c) || c.is_whitespace())),
         _ => false,
     }
+}
+
+/// The part of `clip` inside `r`
+fn intersect(clip: [i32; 4], r: [i32; 4]) -> [i32; 4] {
+    let (x, y) = (clip[0].max(r[0]), clip[1].max(r[1]));
+    [x, y, (clip[0] + clip[2]).min(r[0] + r[2]) - x, (clip[1] + clip[3]).min(r[1] + r[3]) - y]
+}
+
+/// Whether nothing of `r` shows inside `clip`. An element without a size says nothing about
+/// where its content is.
+fn outside(clip: [i32; 4], r: [i32; 4]) -> bool {
+    let i = intersect(clip, r);
+    r[2] > 0 && r[3] > 0 && (i[2] <= 0 || i[3] <= 0)
+}
+
+/// Limits and results of one tree walk
+struct Walk {
+    max_depth: u32,
+    max_nodes: usize,
+    /// Include what is scrolled out of view
+    all: bool,
+    start: Instant,
+    nodes: Vec<Node>,
+    snap: Snapshot,
+    truncated: bool,
+    /// Elements left out because they are scrolled out of view
+    hidden: usize,
+}
+
+/// An element looked up by id
+struct Target<'a> {
+    id: u32,
+    el: &'a Cf,
+    node: &'a Node,
+    snap: &'a Snapshot,
 }
 
 /// Nodes and live elements of one tree walk, by id
@@ -421,11 +545,11 @@ struct Snapshot {
 }
 
 pub struct Mac {
-    /// The snapshot element ids resolve against
-    live: Snapshot,
+    /// The snapshots element ids resolve against
+    recent: Recent<Snapshot>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
-    /// Result of the last `no_cache` tree, promoted to `live` by `commit_staged`
+    /// Result of the last `no_cache` tree, promoted to `recent` by `commit_staged`
     staged: Option<Snapshot>,
     /// Chromium/Electron processes already asked to build their accessibility tree
     web_ax_enabled: Vec<u32>,
@@ -438,9 +562,9 @@ impl Mac {
         // Do not let one unresponsive application stall every call for the default 6 s per attribute.
         // SAFETY: the system-wide element is a valid target for the process-wide timeout
         if let Some(sys) = Cf::owned(unsafe { AXUIElementCreateSystemWide() }) {
-            unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.5) };
+            unsafe { AXUIElementSetMessagingTimeout(sys.0, ANSWER_SECS) };
         }
-        Ok(Self { live: Snapshot::default(), next_id: 1, staged: None, web_ax_enabled: Vec::new(), settled: Vec::new() })
+        Ok(Self { recent: Recent::new(), next_id: 1, staged: None, web_ax_enabled: Vec::new(), settled: Vec::new() })
     }
 
     fn run_jxa(script: &str) -> Result<String> {
@@ -479,48 +603,35 @@ impl Mac {
     fn list_windows(&mut self) -> Result<Vec<Node>> {
         ensure_trusted()?;
         let mut nodes = Vec::new();
+        let mut snap = Snapshot::default();
         for (pid, w, title) in Self::all_windows(None) {
             let id = self.alloc_id();
-            nodes.push(Node {
+            let node = Node {
                 id,
                 depth: 0,
                 role: "window".into(),
                 name: title,
                 value: None,
                 automation_id: String::new(),
-                rect: w.rect(),
+                rect: w.rect().unwrap_or_default(),
                 states: vec![],
                 actions: vec![],
                 pid: Some(pid),
-            });
+            };
+            snap.nodes.insert(id, node.clone());
+            snap.els.insert(id, w);
+            nodes.push(node);
         }
+        self.recent.push(snap);
         Ok(nodes)
     }
 
     fn describe(&mut self, el: &Cf, depth: u32, pid: Option<u32>) -> Node {
-        let role = el.attr_text("AXRole").trim_start_matches("AX").to_lowercase();
-        let role = if role.is_empty() { "element".to_string() } else { role };
-        let mut name = el.attr_text("AXTitle");
-        if name.is_empty() {
-            name = el.attr_text("AXDescription");
-        }
-        let subrole = el.attr_text("AXSubrole");
-        // A tab is a radio button to macOS; the subrole tells them apart
-        let is_tab = subrole == "AXTabButton";
-        let role = if is_tab { "tab".to_string() } else { role };
-        if name.is_empty() {
-            // The window's title-bar buttons carry no title, only a subrole
-            name = match subrole.as_str() {
-                "AXCloseButton" => "close",
-                "AXMinimizeButton" => "minimize",
-                "AXZoomButton" | "AXFullScreenButton" => "zoom",
-                _ => "",
-            }
-            .to_string();
-        }
+        let (role, subrole, name) = el.identity();
+        let is_tab = role == "tab";
         let editable = ["textfield", "textarea", "combobox", "searchfield"].iter().any(|r| role.contains(r));
         // Web content reports an empty value on nearly every element; keep it only where it means something
-        let value = el.attr("AXValue").and_then(|v| v.text()).filter(|v| v.len() < 200 && (editable || !v.is_empty()));
+        let value = el.value().filter(|v| editable || !v.is_empty());
         let toggles = matches!(role.as_str(), "checkbox" | "radiobutton") || subrole == "AXSwitch";
         let mut states = Vec::new();
         if el.attr("AXFocused").is_some_and(|v| v.truthy()) {
@@ -537,11 +648,18 @@ impl Mac {
             }
         }
         let mut actions = Vec::new();
-        if el.action_names().iter().any(|a| a == "AXPress") {
+        let offered = el.action_names();
+        if offered.iter().any(|a| a == "AXPress") {
             actions.push(if toggles { "toggle" } else { "invoke" }.to_string());
         }
         if editable {
             actions.push("set_value".to_string());
+        }
+        if matches!(role.as_str(), "popupbutton" | "menubutton" | "combobox" | "disclosuretriangle") {
+            actions.push("expand".to_string());
+        }
+        if offered.iter().any(|a| a == "AXScrollToVisible") {
+            actions.push("scroll_into_view".to_string());
         }
         Node {
             id: self.alloc_id(),
@@ -550,62 +668,97 @@ impl Mac {
             name,
             value,
             automation_id: el.attr_text("AXIdentifier"),
-            rect: el.rect(),
+            rect: el.rect().unwrap_or_default(),
             states,
             actions,
             pid,
         }
     }
 
-    fn walk(&mut self, el: Cf, depth: u32, limits: (u32, usize), pid: Option<u32>, out: &mut Vec<Node>, snap: &mut Snapshot) -> bool {
-        if out.len() >= limits.1 {
-            return true;
+    /// Read `el` and what is below it. `clip` is the visible part of the scroll area around it.
+    fn walk(&mut self, el: Cf, depth: u32, pid: Option<u32>, clip: Option<[i32; 4]>, w: &mut Walk) {
+        if w.nodes.len() >= w.max_nodes || w.start.elapsed() > WALK_LIMIT || UNANSWERED.load(Ordering::Relaxed) > 1 {
+            w.truncated = true;
+            return;
         }
-        let node = self.describe(&el, depth, pid);
-        let kids = if depth < limits.0 { el.attr("AXChildren").map(|c| c.items()).unwrap_or_default() } else { Vec::new() };
+        let mut node = self.describe(&el, depth, pid);
+        if clip.is_some_and(|c| outside(c, node.rect)) {
+            if !w.all {
+                w.hidden += 1;
+                return;
+            }
+            node.states.push("offscreen".to_string());
+        }
+        let clip = match node.role.as_str() {
+            "scrollarea" if node.rect[2] > 0 && node.rect[3] > 0 => Some(clip.map_or(node.rect, |c| intersect(c, node.rect))),
+            // These open on top of the area they belong to
+            "menu" | "popover" | "sheet" | "window" => None,
+            _ => clip,
+        };
+        let kids = if depth < w.max_depth { el.attr("AXChildren").map(|c| c.items()).unwrap_or_default() } else { Vec::new() };
         // Web and Electron apps wrap everything in dozens of anonymous containers and draw icons as
         // private-use glyphs. Neither tells an agent anything, so leave them out; a container's
         // children take its place at the same depth.
         let child_depth = if depth > 0 && is_noise(&node) {
             depth
         } else {
-            snap.nodes.insert(node.id, node.clone());
-            snap.els.insert(node.id, el);
-            out.push(node);
+            w.snap.nodes.insert(node.id, node.clone());
+            w.snap.els.insert(node.id, el);
+            w.nodes.push(node);
             depth + 1
         };
-        let mut truncated = false;
         for k in kids {
-            truncated |= self.walk(k, child_depth, limits, None, out, snap);
+            self.walk(k, child_depth, None, clip, w);
         }
-        truncated
     }
 
-    fn tree(&mut self, window: Option<&str>, pid: Option<u32>, max_depth: u32, max_nodes: usize, no_cache: bool) -> Result<(Vec<Node>, bool)> {
-        ensure_trusted()?;
-        let want = window.unwrap_or("").to_lowercase();
-        let target = Self::all_windows(pid).into_iter().find(|(_, _, title)| want.is_empty() || title.to_lowercase().contains(&want));
-        let mut nodes = Vec::new();
-        let mut snap = Snapshot::default();
-        let mut truncated = false;
-        if let Some((wpid, win, _)) = target {
-            self.enable_web_accessibility(wpid, &win);
-            self.settle_first_read(wpid, &win);
-            snap.pid = Some(wpid);
-            truncated = self.walk(win, 0, (max_depth, max_nodes), Some(wpid), &mut nodes, &mut snap);
-            snap.window = nodes.first().map(|n| n.id);
+    fn find_window(window: Option<&str>, pid: Option<u32>) -> Result<(u32, Cf)> {
+        UNANSWERED.store(0, Ordering::Relaxed);
+        let windows = Self::all_windows(pid).into_iter().map(|(pid, win, title)| ((pid, win), title));
+        let found = pick_window(windows, window.unwrap_or(""));
+        match (found, UNANSWERED.load(Ordering::Relaxed)) {
+            (Some(found), _) => Ok(found),
+            (None, _) if screen_locked() => bail!("the screen is locked, so no windows can be read; unlock the Mac first"),
+            (None, silent) => Err(no_window(silent as usize)),
         }
-        if no_cache {
-            self.staged = Some(snap);
+    }
+
+    fn tree(&mut self, p: &Value) -> Result<Value> {
+        ensure_trusted()?;
+        let (window, pid) = window_params(p);
+        let number = |key: &str, default: u64| p.get(key).and_then(Value::as_u64).unwrap_or(default);
+        let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let mut walk = Walk {
+            max_depth: number("depth", 14) as u32,
+            max_nodes: number("max", 400) as usize,
+            all: flag("all"),
+            start: Instant::now(),
+            nodes: Vec::new(),
+            snap: Snapshot::default(),
+            truncated: false,
+            hidden: 0,
+        };
+        let (wpid, win) = Self::find_window(window, pid)?;
+        // Only this application's silence counts, not that of others passed on the way here
+        UNANSWERED.store(0, Ordering::Relaxed);
+        self.enable_web_accessibility(wpid, &win);
+        self.settle_first_read(wpid, &win);
+        walk.start = Instant::now();
+        walk.snap.pid = Some(wpid);
+        self.walk(win, 0, Some(wpid), None, &mut walk);
+        if UNANSWERED.load(Ordering::Relaxed) > 1 {
+            bail!("the application (pid {wpid}) is not responding");
+        }
+        walk.snap.window = walk.nodes.first().map(|n| n.id);
+        if flag("no_cache") {
+            self.staged = Some(walk.snap);
         } else {
-            self.live = snap;
+            self.recent.push(walk.snap);
             self.staged = None;
         }
-        Ok((nodes, truncated))
+        Ok(json!({ "nodes": walk.nodes, "truncated": walk.truncated, "hidden": walk.hidden }))
     }
 
-    /// Electron and other Chromium apps expose only an empty shell until an assistive client asks
-    /// for more. `AXManualAccessibility` is that request; other apps reject the attribute.
     /// Frameworks that build their accessibility tree on demand (AccessKit, used by GPUI, egui
     /// and others) answer the first query with a bare window and fill it in on the next frame.
     /// The first time a process is read, give a nearly empty window a moment to grow.
@@ -629,6 +782,8 @@ impl Mac {
         }
     }
 
+    /// Electron and other Chromium apps expose only an empty shell until an assistive client asks
+    /// for more. `AXManualAccessibility` is that request; other apps reject the attribute.
     fn enable_web_accessibility(&mut self, pid: u32, win: &Cf) {
         if self.web_ax_enabled.contains(&pid) {
             return;
@@ -662,50 +817,288 @@ impl Mac {
     fn commit_staged(&mut self, id: u32) -> Result<()> {
         match self.staged.take() {
             Some(snap) if snap.nodes.contains_key(&id) => {
-                self.live = snap;
+                self.recent.push(snap);
                 Ok(())
             }
             _ => bail!("staged snapshot is gone; run `tree`"),
         }
     }
 
-    fn el(&self, p: &Value) -> Result<(u32, &Cf, &Node)> {
+    fn el(&self, p: &Value) -> Result<Target<'_>> {
         let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
-        let el = self.live.els.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
-        let node = self.live.nodes.get(&id).with_context(|| format!("unknown id {id}; run `tree` first"))?;
-        Ok((id, el, node))
-    }
-
-    /// Bring the application of the current tree to the front and focus `el`, so key events reach it
-    fn focus(&self, el: &Cf) -> Result<()> {
-        self.activate()?;
-        // SAFETY: kCFBooleanTrue is an immortal constant
-        el.set("AXFocused", unsafe { kCFBooleanTrue })?;
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(())
-    }
-
-    /// Bring the application and window of the current tree to the front. Synthetic mouse and key
-    /// events go to whatever is on top, so they are only sent once this has happened.
-    fn activate(&self) -> Result<()> {
-        // SAFETY: kCFBooleanTrue is an immortal constant
-        let yes = unsafe { kCFBooleanTrue };
-        if let Some(win) = self.live.window.and_then(|id| self.live.els.get(&id)) {
-            let _ = win.perform("AXRaise");
-        }
-        if let Some(app) = self.live.pid.and_then(app_element) {
-            let _ = app.set("AXFrontmost", yes);
-            // Activation is asynchronous. Keys posted before it finishes go to whichever
-            // application is still in front, so wait for it and refuse to type blind.
-            let start = Instant::now();
-            while !app.attr("AXFrontmost").is_some_and(|v| v.truthy()) {
-                if start.elapsed() > Duration::from_millis(2000) {
-                    bail!("could not bring the application to the front, so no input was sent");
-                }
-                std::thread::sleep(Duration::from_millis(20));
+        let (target, newest) = self
+            .recent
+            .find(|snap| Some(Target { id, el: snap.els.get(&id)?, node: snap.nodes.get(&id)?, snap }))
+            .with_context(|| format!("unknown id {id}; run `tree` first"))?;
+        // Lists reuse their rows, so an element from an older tree may stand for something else now
+        if !newest && target.node.depth > 0 {
+            let (role, _, name) = target.el.identity();
+            if (role.as_str(), name.as_str()) != (target.node.role.as_str(), target.node.name.as_str()) {
+                return Err(stale(id, &format!("{} {:?}", target.node.role, target.node.name)));
             }
         }
+        Ok(target)
+    }
+
+    /// Bring a window and its application to the front. Synthetic mouse and key events go to
+    /// whatever is on top, so they are only sent once this has happened. With `keys`, also make
+    /// sure it is this window of the application that gets them.
+    fn bring_forward(pid: Option<u32>, win: Option<&Cf>, keys: bool) -> Result<()> {
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        let yes = unsafe { kCFBooleanTrue };
+        if let Some(win) = win {
+            let _ = win.perform("AXRaise");
+        }
+        let Some(app) = pid.and_then(app_element) else { return Ok(()) };
+        let _ = app.set("AXFrontmost", yes);
+        // Activation is asynchronous. Keys posted before it finishes go to whichever
+        // application is still in front, so wait for it and refuse to type blind.
+        until(Duration::from_secs(2), || app.attr("AXFrontmost").filter(Cf::truthy))
+            .context("could not bring the application to the front, so no input was sent")?;
+        if keys && let Some(win) = win {
+            let _ = win.set("AXMain", yes);
+            let front = until(Duration::from_millis(500), || {
+                let (key, main) = (app.attr("AXFocusedWindow"), app.attr("AXMainWindow"));
+                let unknown = key.is_none() && main.is_none();
+                (unknown || key.is_some_and(|w| w.same(win)) || main.is_some_and(|w| w.same(win))).then_some(())
+            });
+            front.context("another window of the application has the keyboard, so no keys were sent")?;
+        }
         Ok(())
+    }
+
+    fn activate(t: &Target, keys: bool) -> Result<()> {
+        let win = t.snap.window.map_or(Some(t.el), |id| t.snap.els.get(&id));
+        Self::bring_forward(t.snap.pid.or(t.node.pid), win, keys)
+    }
+
+    /// Whether key events reach `t`: it, or something inside it, has the keyboard focus
+    fn is_focused(t: &Target) -> bool {
+        t.el.attr("AXFocused").is_some_and(|v| v.truthy())
+            || t.snap
+                .pid
+                .or(t.node.pid)
+                .and_then(app_element)
+                .and_then(|app| app.attr("AXFocusedUIElement"))
+                .is_some_and(|f| f.lineage().any(|e| e.same(t.el)))
+    }
+
+    /// Bring the window of `t` to the front and give it the keyboard focus
+    fn focus(t: &Target) -> Result<()> {
+        Self::activate(t, true)?;
+        // SAFETY: kCFBooleanTrue is an immortal constant
+        let asked = t.el.set("AXFocused", unsafe { kCFBooleanTrue });
+        let focused = |ms| until(Duration::from_millis(ms), || Self::is_focused(t).then_some(())).is_some();
+        if !focused(500) {
+            // A click does what an ignored request did not, and in a text field it does nothing else
+            if t.node.actions.iter().any(|a| a == "set_value") {
+                let (x, y) = Self::click_point(t)?;
+                post_mouse(x, y, false);
+            }
+            if !focused(500) {
+                asked?;
+                bail!("element #{} did not take the keyboard focus", t.id);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    /// The live rectangle of `t`; an error if it has none, which is not the same as (0, 0)
+    fn bounds(t: &Target) -> Result<[i32; 4]> {
+        t.el.rect()
+            .filter(|r| r[2] > 0 && r[3] > 0)
+            .with_context(|| format!("element #{} has no position on the screen; re-run `tree`, or use an action that needs none, such as `invoke`", t.id))
+    }
+
+    /// Whether the center of `el` shows, given the scroll areas and the window around it
+    fn in_view(el: &Cf, r: [i32; 4]) -> bool {
+        let (x, y) = (r[0] + r[2] / 2, r[1] + r[3] / 2);
+        for up in el.lineage().skip(1) {
+            let role = up.attr_text("AXRole");
+            if role == "AXMenu" {
+                break;
+            }
+            if matches!(role.as_str(), "AXScrollArea" | "AXWindow")
+                && let Some(a) = up.rect()
+                && !((a[0]..a[0] + a[2]).contains(&x) && (a[1]..a[1] + a[3]).contains(&y))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where to click `t`. Its position is read live, because the window may have moved since `tree`.
+    fn click_point(t: &Target) -> Result<(i32, i32)> {
+        let r = Self::bounds(t)?;
+        if !Self::in_view(t.el, r) {
+            bail!("element #{} is scrolled out of view, so a click would hit something else; use `scroll-into-view` first", t.id);
+        }
+        Ok((r[0] + r[2] / 2, r[1] + r[3] / 2))
+    }
+
+    fn toggle(t: &Target) -> Result<Value> {
+        let id = t.id;
+        if !t.node.actions.iter().any(|a| a == "toggle") {
+            bail!("element #{id} is a {}, not something that toggles", t.node.role);
+        }
+        let name = |v: &str| match v {
+            "0" => "off".to_string(),
+            "1" => "on".to_string(),
+            "2" => "mixed".to_string(),
+            v => v.to_string(),
+        };
+        let before = t.el.value();
+        if t.node.role == "radiobutton" && before.as_deref() == Some("1") {
+            return Ok(json!({ "ok": format!("#{id} is already on") }));
+        }
+        t.el.perform("AXPress")?;
+        // The press is only queued; the new state shows up a moment later
+        let changed = until(Duration::from_secs(1), || t.el.value().filter(|v| Some(v) != before.as_ref()));
+        match (changed, before) {
+            (Some(now), _) => Ok(json!({ "ok": format!("toggled #{id} {}", name(&now)) })),
+            (None, Some(before)) if t.el.value().is_some() => {
+                bail!("pressed #{id}, but it still reads {}; re-run `tree` to see what the application did", name(&before))
+            }
+            _ => Ok(json!({ "ok": format!("pressed #{id}, whose state cannot be read back"), "verified": false })),
+        }
+    }
+
+    /// Select everything in a text field, so that typing replaces it
+    fn select_all(el: &Cf, current: &str) {
+        if current.is_empty() {
+            return;
+        }
+        let range = CFRange { location: 0, length: current.encode_utf16().count() as isize };
+        // SAFETY: `range` is a live CFRange, which is what kind 4 asks for; the call copies it
+        let value = Cf::owned(unsafe { AXValueCreate(AX_VALUE_RANGE, (&raw const range).cast()) });
+        let selected = value.is_some_and(|v| el.set("AXSelectedTextRange", v.0).is_ok())
+            && until(Duration::from_millis(300), || (el.attr_text("AXSelectedText") == current).then_some(())).is_some();
+        if !selected {
+            // Cmd+A works through the Edit menu, which not every application has
+            post_key(0, 0x0010_0000, None);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn set_value(t: &Target, text: &str) -> Result<Value> {
+        let before = t.el.value();
+        let secure = t.el.attr_text("AXSubrole") == "AXSecureTextField";
+        let result = |limit: u64| {
+            let read = || {
+                let now = t.el.value();
+                // A password field shows one dot per character
+                match &now {
+                    Some(v) if secure && v.chars().count() == text.chars().count() => Written::Yes,
+                    Some(_) if secure => Written::Unreadable,
+                    // An empty field may read as its placeholder
+                    Some(v) if text.is_empty() && *v == t.el.attr_text("AXPlaceholderValue") => Written::Yes,
+                    _ => Written::judge(text, before.as_deref(), now.as_deref()),
+                }
+            };
+            until(Duration::from_millis(limit), || Some(read()).filter(|w| *w == Written::Yes)).unwrap_or_else(read)
+        };
+        let editable = t.node.actions.iter().any(|a| a == "set_value");
+        // Web views ignore the new value of a field without the focus, or take it without telling
+        // the page. Focus within the window is enough; it need not be in front.
+        if editable {
+            // SAFETY: kCFBooleanTrue is an immortal constant
+            let _ = t.el.set("AXFocused", unsafe { kCFBooleanTrue });
+            until(Duration::from_millis(200), || t.el.attr("AXFocused").filter(Cf::truthy));
+        }
+        // A password field of a web page always takes it without telling the page, so type those
+        if !secure && t.el.set("AXValue", Cf::str(text).0).is_ok() {
+            let written = result(500);
+            if !matches!(written, Written::Unchanged | Written::Unreadable) {
+                return written.reply(t.id);
+            }
+        }
+        if !editable {
+            bail!("element #{} is a {}, not a text field; to choose from a list, `invoke` it and then the item", t.id, t.node.role);
+        }
+        // Type over it, as a person would
+        Self::focus(t)?;
+        Self::select_all(t.el, before.as_deref().unwrap_or_default());
+        if text.is_empty() {
+            post_key(51, 0, None);
+        } else {
+            post_text(text);
+        }
+        result(1500).reply(t.id)
+    }
+
+    fn type_text(t: &Target, text: &str) -> Result<Value> {
+        Self::focus(t)?;
+        let before = t.el.value();
+        post_text(text);
+        // A newline may submit and clear the field, so an unchanged value proves nothing then
+        if !text.is_empty() && !text.contains('\n') && t.node.actions.iter().any(|a| a == "set_value") && before.is_some() {
+            until(Duration::from_millis(1500), || (t.el.value() != before).then_some(()))
+                .with_context(|| format!("typed, but the text of #{} did not change", t.id))?;
+        }
+        Ok(json!({ "ok": "typed" }))
+    }
+
+    fn expand(t: &Target, open: bool) -> Result<Value> {
+        let (el, id) = (t.el, t.id);
+        let word = if open { "expanded" } else { "collapsed" };
+        let done = || Ok(json!({ "ok": format!("#{id} {word}") }));
+        // SAFETY: both are immortal constants
+        let want = unsafe { if open { kCFBooleanTrue } else { kCFBooleanFalse } };
+        // The triangle of a web page's <details> is only its label; what opens is around it
+        let around = if t.node.role == "disclosuretriangle" { el.attr("AXParent") } else { None };
+        for e in std::iter::once(el).chain(&around) {
+            for attr in ["AXDisclosing", "AXExpanded", "AXValue"] {
+                let state = || e.attr(attr).map(|v| v.truthy());
+                let Some(now) = state() else { continue };
+                let settable = attr != "AXValue" && e.can_set(attr);
+                let means_it = match attr {
+                    "AXValue" => t.node.role == "disclosuretriangle" && e.same(el) && el.action_names().iter().any(|a| a == "AXPress"),
+                    // WebKit reports "not expanded" for every element, the page itself included
+                    _ => settable || !e.lineage().skip(1).any(|up| up.attr_text("AXRole") == "AXWebArea" && up.attr(attr).is_some()),
+                };
+                if !means_it {
+                    continue;
+                }
+                if now == open {
+                    return Ok(json!({ "ok": format!("#{id} is already {word}") }));
+                }
+                let settled = || until(Duration::from_millis(500), || (state() == Some(open)).then_some(())).is_some();
+                if (settable && e.set(attr, want).is_ok() && settled()) || (e.perform("AXPress").is_ok() && settled()) {
+                    return done();
+                }
+                bail!("element #{id} could not be {word}");
+            }
+        }
+        // Pop-up buttons report no state; their menu is there or it is not
+        let menu = || el.attr("AXChildren").and_then(|c| c.items().into_iter().find(|k| k.attr_text("AXRole") == "AXMenu"));
+        if menu().is_some() == open && t.node.actions.iter().any(|a| a == "expand") {
+            return Ok(json!({ "ok": format!("#{id} is already {word}") }));
+        }
+        if !t.node.actions.iter().any(|a| a == "expand") {
+            bail!("element #{id} is a {}, which does not expand", t.node.role);
+        }
+        // An open menu can keep the request from returning, so judge by the menu alone
+        let asked = match menu() {
+            Some(menu) => menu.perform("AXCancel"),
+            None => el.perform("AXPress").or_else(|_| el.perform("AXShowMenu")),
+        };
+        if until(Duration::from_secs(1), || (menu().is_some() == open).then_some(())).is_some() {
+            return done();
+        }
+        asked?;
+        bail!("element #{id} could not be {word}")
+    }
+
+    fn scroll_into_view(t: &Target) -> Result<Value> {
+        let visible = || Self::bounds(t).is_ok_and(|r| Self::in_view(t.el, r));
+        if visible() {
+            return Ok(json!({ "ok": format!("#{} is in view", t.id) }));
+        }
+        t.el.perform("AXScrollToVisible")?;
+        until(Duration::from_secs(1), || visible().then_some(())).with_context(|| format!("asked to scroll to #{}, but it is still out of view", t.id))?;
+        Ok(json!({ "ok": format!("scrolled to #{}", t.id) }))
     }
 
     fn resolve_cg_window_id(&self, window: Option<&str>, pid: Option<u32>) -> Option<u32> {
@@ -723,11 +1116,13 @@ for (const w of list) {{
   if ((w.kCGWindowLayer || 0) !== 0) continue;
   const wpid = w.kCGWindowOwnerPID || 0;
   if (wantPid !== null && wpid !== wantPid) continue;
-  const title = String(w.kCGWindowName || w.kCGWindowOwnerName || "");
-  if (!wantTitle || title.toLowerCase().includes(wantTitle)) {{
+  const title = String(w.kCGWindowName || w.kCGWindowOwnerName || "").toLowerCase();
+  // An exact title wins over one that contains it
+  if (!wantTitle || title === wantTitle) {{
     found = w.kCGWindowNumber;
     break;
   }}
+  if (found === null && title.includes(wantTitle)) found = w.kCGWindowNumber;
 }}
 found === null ? "" : String(found);
 "#
@@ -736,81 +1131,51 @@ found === null ? "" : String(found);
     }
 }
 
-fn png_dimensions(png: &[u8]) -> (u32, u32) {
-    if png.len() >= 24 && &png[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
-        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-        return (w, h);
+fn window_params(p: &Value) -> (Option<&str>, Option<u32>) {
+    (p.get("window").and_then(Value::as_str), p.get("pid").and_then(Value::as_u64).map(|x| x as u32))
+}
+
+/// Bring the window named in the request, if there is one, to the front, ready for keys
+fn aim_keys(p: &Value) -> Result<()> {
+    let (window, pid) = window_params(p);
+    if window.is_none() && pid.is_none() {
+        return Ok(());
     }
-    (0, 0)
+    let (pid, win) = Mac::find_window(window, pid).context("no keys were sent")?;
+    Mac::bring_forward(Some(pid), Some(&win), true)
 }
 
 impl Platform for Mac {
     fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
         match method {
             "windows" => Ok(json!({ "nodes": self.list_windows()? })),
-            "tree" => {
-                let win = p.get("window").and_then(Value::as_str);
-                let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
-                let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8) as u32;
-                let max = p.get("max").and_then(Value::as_u64).unwrap_or(300) as usize;
-                let no_cache = p.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-                let (nodes, truncated) = self.tree(win, pid, depth, max, no_cache)?;
-                Ok(json!({ "nodes": nodes, "truncated": truncated }))
-            }
+            "tree" => self.tree(p),
             "commit_staged" => {
                 let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
                 self.commit_staged(id)?;
                 Ok(json!({ "ok": true }))
             }
-            "wait" => {
-                let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
-                let win = p.get("window").and_then(Value::as_str);
-                let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
-                let timeout = Duration::from_millis(p.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
-                let start = Instant::now();
-                loop {
-                    let (nodes, _) = self.tree(win, pid, 8, 300, true)?;
-                    if let Some(found) = nodes.into_iter().find(|n| {
-                        n.name.to_lowercase().contains(&text) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&text))
-                    }) {
-                        // Make the returned id actionable right away.
-                        self.commit_staged(found.id)?;
-                        return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
-                    }
-                    if start.elapsed() >= timeout {
-                        bail!("timed out waiting for `{text}`");
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+            "invoke" | "select" => {
+                let t = self.el(p)?;
+                t.el.perform("AXPress")?;
+                Ok(json!({ "ok": format!("invoked #{}", t.id) }))
             }
-            "invoke" | "toggle" | "select" => {
-                let (id, el, node) = self.el(p)?;
-                if method == "toggle" && !node.actions.iter().any(|a| a == "toggle") {
-                    bail!("element #{id} is a {}, not something that toggles", node.role);
-                }
-                el.perform("AXPress")?;
-                if method == "toggle" {
-                    let on = el.attr("AXValue").is_some_and(|v| v.truthy());
-                    return Ok(json!({ "ok": format!("toggled #{id} {}", if on { "on" } else { "off" }) }));
-                }
-                Ok(json!({ "ok": format!("invoked #{id}") }))
-            }
+            "toggle" => Self::toggle(&self.el(p)?),
+            "expand" => Self::expand(&self.el(p)?, p.get("collapse").and_then(Value::as_bool) != Some(true)),
+            "scroll_into_view" => Self::scroll_into_view(&self.el(p)?),
             "focus" => {
-                let (id, el, _) = self.el(p)?;
-                self.focus(el)?;
-                Ok(json!({ "ok": format!("focused #{id}") }))
+                let t = self.el(p)?;
+                Self::focus(&t)?;
+                Ok(json!({ "ok": format!("focused #{}", t.id) }))
             }
             "click" => {
                 ensure_trusted()?;
                 let (x, y) = if p.get("id").is_some() {
-                    // The element is only clickable if its window is on top, and its position
-                    // is read live because the window may have moved since `tree`.
-                    self.activate()?;
+                    let t = self.el(p)?;
+                    // The element is only clickable if its window is on top
+                    Self::activate(&t, false)?;
                     std::thread::sleep(Duration::from_millis(120));
-                    let (_, el, _) = self.el(p)?;
-                    let r = el.rect();
-                    (r[0] + r[2] / 2, r[1] + r[3] / 2)
+                    Self::click_point(&t)?
                 } else {
                     (
                         p.get("x").and_then(Value::as_i64).context("missing id or x/y")? as i32,
@@ -821,24 +1186,16 @@ impl Platform for Mac {
                 Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
             }
             "set_value" => {
-                let (id, el, _) = self.el(p)?;
                 let text = p.get("value").or_else(|| p.get("text")).and_then(Value::as_str).context("missing value")?;
-                if el.set("AXValue", Cf::str(text).0).is_ok() {
-                    return Ok(json!({ "ok": format!("set_value #{id}") }));
-                }
-                // Not settable through Accessibility: focus it, select all and type over it.
-                self.focus(el)?;
-                post_key(0, 0x0010_0000, None);
-                post_text(text);
-                Ok(json!({ "ok": format!("set_value #{id} (typed)") }))
+                Self::set_value(&self.el(p)?, text)
             }
             "type" => {
                 ensure_trusted()?;
                 let text = p.get("text").or_else(|| p.get("value")).and_then(Value::as_str).context("missing text")?;
                 if p.get("id").is_some() {
-                    let (_, el, _) = self.el(p)?;
-                    self.focus(el)?;
+                    return Self::type_text(&self.el(p)?, text);
                 }
+                aim_keys(p)?;
                 post_text(text);
                 Ok(json!({ "ok": "typed" }))
             }
@@ -846,6 +1203,7 @@ impl Platform for Mac {
                 ensure_trusted()?;
                 let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?.to_lowercase();
                 let (code, flags) = parse_keys(&keys)?;
+                aim_keys(p)?;
                 post_key(code, flags, None);
                 Ok(json!({ "ok": format!("key {keys}") }))
             }
@@ -854,9 +1212,9 @@ impl Platform for Mac {
                 let out_path = p.get("path").and_then(Value::as_str).map(std::path::PathBuf::from).unwrap_or_else(|| tmp.clone());
                 let mut cmd = Command::new("screencapture");
                 cmd.arg("-x");
-                if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let n = self.live.nodes.get(&(id as u32)).with_context(|| format!("unknown id {id}; run tree first"))?;
-                    cmd.args(["-R", &format!("{},{},{},{}", n.rect[0], n.rect[1], n.rect[2], n.rect[3])]);
+                if p.get("id").is_some() {
+                    let r = Self::bounds(&self.el(p)?)?;
+                    cmd.args(["-R", &format!("{},{},{},{}", r[0], r[1], r[2], r[3])]);
                 } else {
                     let win = p.get("window").and_then(Value::as_str);
                     let pid = p.get("pid").and_then(Value::as_u64).map(|x| x as u32);
@@ -974,6 +1332,15 @@ mod tests {
         assert_eq!(parse_keys("alt+f4").unwrap(), (118, 0x0008_0000));
         assert!(parse_keys("cmd").is_err());
         assert!(parse_keys("hyperkey").is_err());
+    }
+
+    #[test]
+    fn only_elements_wholly_outside_the_scroll_area_are_off_screen() {
+        let area = [100, 100, 200, 100];
+        assert!(!outside(area, [100, 180, 50, 40]), "partly visible");
+        assert!(outside(area, [100, 200, 50, 40]), "just below");
+        assert!(!outside(area, [0, 0, 0, 0]), "no size, nothing known");
+        assert!(outside(intersect(area, [0, 0, 150, 150]), [160, 110, 10, 10]), "nested areas");
     }
 
     #[test]

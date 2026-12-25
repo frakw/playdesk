@@ -125,14 +125,18 @@ PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 
 `playdesk host` 必須在要操作的桌面工作階段內、以同一個使用者啟動；從單純的 SSH 登入啟動會看不到任何視窗。預先編譯檔的下載指令與無頭 Linux 的設定方式見 [README.md](README.md#quick-start)。
 
+元素編號來自 `tree`（或 `wait`），不會重複使用。host 會保留最近 32 份樹，所以多個代理可以同時操作不同視窗；太舊、或元素已經變成別的東西的編號會被拒絕。
+
+動作回報的是實際結果：`set` 要讀回新文字才算成功，`toggle` 會印出最後的狀態，`click` 會拒絕不在畫面內的元素。任何動作加上 `--then-tree`（MCP 為 `then_tree`），就會一併回傳操作後的樹，以及畫面有沒有改變。
+
 **已知限制**
 
 - 優先使用 `invoke`／`set`／`toggle`：它們走無障礙介面，不需要可見、已解鎖的桌面。`click`、`type`、`key` 送出的是合成輸入，Windows 在鎖定或中斷連線的工作階段會拒絕。
 - Linux 上的 GTK 4 程式會把所有元素的位置回報為 `0,0`，`click <id>` 會點錯位置，請改用 `invoke` 或 `click --x/--y`。
-- Linux 上的 `shot --window` 會存下整個螢幕，不是只有該視窗；`shot --id` 則會裁切到該元素。
 - `wait` 每次輪詢都會重讀整棵樹，所以在讀取較慢的平台（Linux、Android）上，文字出現後可能要再等一秒以上才會回傳。
 - macOS 上的 Electron 與 Chromium 程式（以 VS Code 測試）：程式剛啟動後的第一次 `tree` 約需 3 秒，等它建立無障礙樹。VS Code 編輯器裡的文字讀不到；選單、分頁、檔案清單與面板可以。
-- `key` 會送到目前有焦點的控制項，請先執行 `playdesk focus <id>`。
+- `key` 會送到目前有焦點的控制項；加上 `--window` 可先把指定視窗帶到前面，或先執行 `playdesk focus <id>`。
+- 從下拉選單選項目要分兩步：先 `invoke`（或 `expand`）選單，再 `invoke`（或 `select`）項目；`set` 對它無效。
 
 ---
 

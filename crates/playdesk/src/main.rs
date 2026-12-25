@@ -32,6 +32,9 @@ struct Cli {
     /// Explicit UI tree generation from a previous `tree`/`wait` call to guard against stale IDs
     #[arg(long, global = true)]
     tree_gen: Option<u64>,
+    /// After an action, wait for the window to settle and print its new tree, and whether it changed
+    #[arg(long, global = true)]
+    then_tree: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -40,7 +43,8 @@ struct Cli {
 enum Cmd {
     /// Run the host (inside the interactive desktop session, or with --adb for Android)
     Host,
-    /// Start the host in the desktop session now and at every logon (Windows: a scheduled task)
+    /// Windows only: start the host in the desktop session now and at every logon (a scheduled
+    /// task). On macOS and Linux run `playdesk host` in a terminal of the desktop session
     Install,
     /// Connect stdin/stdout to the host (what an agent runs through `ssh <machine> playdesk bridge`)
     Bridge,
@@ -60,65 +64,105 @@ enum Cmd {
         /// Part of the window title
         #[arg(short, long)]
         window: Option<String>,
+        /// Process that owns the window
         #[arg(long)]
         pid: Option<u32>,
+        /// How many levels below the window to read
         #[arg(long, default_value_t = 14)]
         depth: u32,
+        /// How many elements to read
         #[arg(long, default_value_t = 400)]
         max: u32,
-        /// Include off-screen elements
+        /// Include elements that are scrolled out of view or otherwise off-screen
         #[arg(long)]
         all: bool,
+        /// Print long names and values in full instead of their first 500 characters
+        #[arg(long)]
+        full_text: bool,
     },
     /// Wait until an element whose name or value contains TEXT appears
     Wait {
         text: String,
+        /// Part of the window title
         #[arg(short, long)]
         window: Option<String>,
+        /// Process that owns the window
         #[arg(long)]
         pid: Option<u32>,
+        /// Give up after this long
         #[arg(long, default_value_t = 10_000)]
         timeout_ms: u64,
     },
     /// Activate an element (accessibility Invoke: buttons, links, menu items)
     Invoke { id: u32 },
-    /// Set the text of an edit field
+    /// Replace the text of an edit field, and check that it reads back. To choose from a pop-up
+    /// list, `invoke` the list and then the item
     Set { id: u32, value: String },
+    /// Switch a checkbox or switch, and print its new state
     Toggle { id: u32 },
+    /// Open a combo box, tree item or menu
     Expand {
         id: u32,
+        /// Close it instead
         #[arg(long)]
         collapse: bool,
     },
+    /// Select a list item or tab
     Select { id: u32 },
+    /// Bring the element's window forward and give the element the keyboard focus
     Focus { id: u32 },
+    /// Scroll until the element shows
     ScrollIntoView { id: u32 },
     /// Click with the mouse (element center, or --x/--y screen coordinates)
     Click {
         id: Option<u32>,
+        /// Screen position, if no ID is given
         #[arg(long)]
         x: Option<i32>,
+        /// Screen position, if no ID is given
         #[arg(long)]
         y: Option<i32>,
+        /// left, right or middle
         #[arg(long, default_value = "left")]
         button: String,
     },
     /// Type text into the focused element (or focus ID first)
     Type {
         text: String,
+        /// Element to focus first
         #[arg(long)]
         id: Option<u32>,
-    },
-    /// Press keys, e.g. "ctrl+l", "enter", "alt+f4", "back"
-    Key { keys: String },
-    /// Save a PNG of a window or element (on the host machine)
-    Shot {
+        /// Bring the window with this in its title forward first; without it, the text goes to
+        /// whatever has the focus
         #[arg(short, long)]
         window: Option<String>,
+        /// Bring this process's window forward first
         #[arg(long)]
         pid: Option<u32>,
+    },
+    /// Press keys, e.g. "ctrl+l", "enter", "alt+f4", "back"
+    Key {
+        keys: String,
+        /// Bring the window with this in its title forward first; without it, the keys go to
+        /// whatever has the focus
+        #[arg(short, long)]
+        window: Option<String>,
+        /// Bring this process's window forward first
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+    /// Save a PNG of a window or element (on the host machine)
+    Shot {
+        /// Part of the window title
+        #[arg(short, long)]
+        window: Option<String>,
+        /// Process that owns the window
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Only this element
         #[arg(long)]
         id: Option<u32>,
+        /// File to write
         #[arg(short, long)]
         out: Option<String>,
     },
@@ -134,6 +178,7 @@ enum Cmd {
     /// CPU, memory and GPU use of a process and its children
     Proc {
         pid: u32,
+        /// How long to measure
         #[arg(long, default_value_t = 1000)]
         sample_ms: u64,
     },
@@ -180,7 +225,7 @@ fn main() -> Result<()> {
             return mcp::run(eff_ssh, eff_bin, adb_opt);
         }
         Cmd::Windows => ("windows", json!({})),
-        Cmd::Tree { window, pid, depth, max, all } => ("tree", json!({ "window": window, "pid": pid, "depth": depth, "max": max, "all": all })),
+        Cmd::Tree { window, pid, depth, max, all, full_text } => ("tree", json!({ "window": window, "pid": pid, "depth": depth, "max": max, "all": all, "full_text": full_text })),
         Cmd::Wait { text, window, pid, timeout_ms } => ("wait", json!({ "text": text, "window": window, "pid": pid, "timeout_ms": timeout_ms })),
         Cmd::Invoke { id } => ("invoke", json!({ "id": id })),
         Cmd::Set { id, value } => ("set_value", json!({ "id": id, "value": value })),
@@ -190,8 +235,8 @@ fn main() -> Result<()> {
         Cmd::Focus { id } => ("focus", json!({ "id": id })),
         Cmd::ScrollIntoView { id } => ("scroll_into_view", json!({ "id": id })),
         Cmd::Click { id, x, y, button } => ("click", json!({ "id": id, "x": x, "y": y, "button": button })),
-        Cmd::Type { text, id } => ("type", json!({ "text": text, "id": id })),
-        Cmd::Key { keys } => ("key", json!({ "keys": keys })),
+        Cmd::Type { text, id, window, pid } => ("type", json!({ "text": text, "id": id, "window": window, "pid": pid })),
+        Cmd::Key { keys, window, pid } => ("key", json!({ "keys": keys, "window": window, "pid": pid })),
         Cmd::Shot { window, pid, id, out } => {
             // The host writes the file, from its own working directory. On this machine make the
             // path absolute so `-o shot.png` lands where the command was run; over SSH it stays
@@ -232,9 +277,16 @@ fn main() -> Result<()> {
         obj.entry("tree_gen".to_string()).or_insert(json!(tgen));
     }
 
+    if cli.then_tree {
+        if !host::is_action(method) {
+            bail!("--then-tree goes with an action, such as `invoke` or `key`");
+        }
+        params["then_tree"] = json!(true);
+    }
+
     let v = if let Some(serial) = adb_opt {
         let mut android = host::android::Android::new(serial);
-        host::dispatch(&mut android, method, &params)?
+        host::dispatch_action(&mut android, method, params)?
     } else if let Some(ssh_host) = cli.ssh.as_deref() {
         call_over_ssh(ssh_host, &cli.remote_bin, method, params)?
     } else if method.starts_with("probe_") {
@@ -245,8 +297,7 @@ fn main() -> Result<()> {
         c.call(method, params)?
     };
 
-    if matches!(method, "tree" | "windows" | "wait")
-        && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
+    if let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
     {
         save_cli_tree_gen(&target_key, tgen);
     }
@@ -332,17 +383,7 @@ fn strip_nulls(mut v: Value) -> Value {
 /// Compact text for people and agents
 fn render(method: &str, v: &Value) -> String {
     match method {
-        "tree" | "windows" => {
-            let nodes: Vec<proto::Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
-            let mut s = proto::format_tree(&nodes);
-            if v["truncated"].as_bool() == Some(true) {
-                s.push_str("… (truncated; use --max or --depth)\n");
-            }
-            if let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64) {
-                s.push_str(&format!("# tree_gen={tgen}\n"));
-            }
-            s
-        }
+        "tree" | "windows" => proto::format_reply(v),
         "probe_metrics" => {
             let mut s = format!(
                 "frames: {} in {}s  fps {}  p50 {}ms  p95 {}ms  p99 {}ms  dropped {}\n",
@@ -357,15 +398,18 @@ fn render(method: &str, v: &Value) -> String {
             s
         }
         "proc" => {
-            let mut s = format!(
-                "cpu {}%  working set {} MB  private {} MB  ({} processes)\ngpu dedicated {} MB  shared {} MB",
-                v["cpu_percent"],
-                v["working_set_mb"],
-                v["private_mb"],
-                v["processes"].as_array().map_or(0, |a| a.len()),
-                v["gpu_dedicated_mb"],
-                v["gpu_shared_mb"]
-            );
+            // Not every platform can measure everything; leave out what is missing
+            let mut parts = Vec::new();
+            for (key, label, unit) in [("cpu_percent", "cpu", "%"), ("working_set_mb", "working set", " MB"), ("private_mb", "private", " MB")] {
+                if !v[key].is_null() {
+                    parts.push(format!("{label} {}{unit}", v[key]));
+                }
+            }
+            let processes = v["processes"].as_array().map_or(0, |a| a.len());
+            let mut s = format!("{}  ({processes} process{})", parts.join("  "), if processes == 1 { "" } else { "es" });
+            if !v["gpu_dedicated_mb"].is_null() || !v["gpu_shared_mb"].is_null() {
+                s.push_str(&format!("\ngpu dedicated {} MB  shared {} MB", v["gpu_dedicated_mb"], v["gpu_shared_mb"]));
+            }
             if let Some(m) = v["gpu_engines_percent"].as_object() {
                 for (k, x) in m {
                     s.push_str(&format!("  {k} {x}%"));
@@ -374,7 +418,13 @@ fn render(method: &str, v: &Value) -> String {
             s.push('\n');
             s
         }
-        _ => format!("{}\n", serde_json::to_string(v).unwrap_or_default()),
+        _ => {
+            let mut s = proto::format_result(v);
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s
+        }
     }
 }
 
@@ -462,6 +512,28 @@ fn install() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        anyhow::bail!("on Linux/macOS, start `playdesk host` from your desktop session (e.g. a systemd --user unit or LaunchAgent)")
+        anyhow::bail!("`install` is for Windows. On macOS and Linux run `playdesk host` in a terminal of your desktop session and leave it running")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_leaves_out_what_the_platform_cannot_measure() {
+        let v = json!({ "cpu_percent": 1.5, "working_set_mb": 80.0, "private_mb": null, "processes": [{}], "gpu_dedicated_mb": null, "gpu_shared_mb": null, "gpu_engines_percent": {} });
+        assert_eq!(render("proc", &v), "cpu 1.5%  working set 80.0 MB  (1 process)\n");
+    }
+
+    #[test]
+    fn every_command_and_option_has_a_help_text() {
+        use clap::CommandFactory;
+        for cmd in Cli::command().get_subcommands() {
+            assert!(cmd.get_about().is_some(), "{}", cmd.get_name());
+            for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
+                assert!(arg.get_help().is_some(), "{} --{}", cmd.get_name(), arg.get_id());
+            }
+        }
     }
 }

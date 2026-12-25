@@ -1,17 +1,20 @@
 //! Windows host: UI Automation for the tree and semantic actions, SendInput as a fallback,
 //! PrintWindow for captures, PDH / DXGI for process and GPU numbers.
 
-use super::Platform;
+use super::{Platform, Recent, Written, no_window, pick_window, stale, until};
 use crate::proto::Node;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use ::windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use ::windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+use ::windows::core::Interface;
 use uiautomation::UIAutomation;
 use uiautomation::UIElement;
 use uiautomation::UITreeWalker;
 use uiautomation::core::UICacheRequest;
-use uiautomation::types::{TreeScope, UIProperty};
+use uiautomation::types::{ExpandCollapseState, TreeScope, UIProperty};
 use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UIScrollItemPattern, UISelectionItemPattern, UITogglePattern, UIValuePattern};
 
 /// Everything `node_cached` reads
@@ -46,20 +49,43 @@ pub struct Win {
     /// Fetches an element's children with every property `node` needs in one cross-process
     /// call; `None` if the request could not be built, in which case the walker is used
     kids_request: Option<UICacheRequest>,
-    /// Elements from the last `tree` / `windows` call, by id
-    cache: HashMap<u32, UIElement>,
+    /// Elements of the last few `tree` / `windows` calls
+    recent: Recent<Snapshot>,
     /// Monotonic element ID counter so stale IDs from older trees are never reused
     next_id: u32,
-    /// Snapshot of the last `no_cache` tree, promoted to `cache` by `commit_staged`
-    staged: Option<HashMap<u32, UIElement>>,
+    /// Snapshot of the last `no_cache` tree, promoted to `recent` by `commit_staged`
+    staged: Option<Snapshot>,
+}
+
+/// Elements of one tree walk, by id, with what they were at the time
+type Snapshot = HashMap<u32, (UIElement, Node)>;
+
+/// UIA_E_TIMEOUT: the application did not answer in time
+const TIMED_OUT: i32 = 0x8013_1505_u32 as i32;
+
+fn e(err: uiautomation::Error) -> anyhow::Error {
+    if err.code() == TIMED_OUT { anyhow!("the application did not answer in time (it may be busy); re-run `tree` to see whether this took effect") } else { anyhow!("{err}") }
+}
+
+/// The same UI Automation, but one that gives up on applications that do not answer. The plain
+/// one waits for a hanging application as long as that takes, and every other request with it.
+fn impatient() -> ::windows::core::Result<UIAutomation> {
+    // SAFETY: COM was initialized on this thread by `UIAutomation::new`
+    unsafe {
+        let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_ALL)?;
+        uia.SetConnectionTimeout(2000)?;
+        uia.SetTransactionTimeout(5000)?;
+        Ok(UIAutomation::from(uia.cast::<IUIAutomation>()?))
+    }
 }
 
 impl Win {
     pub fn new() -> Result<Self> {
         let uia = UIAutomation::new().map_err(|e| anyhow!("UI Automation: {e}"))?;
+        let uia = impatient().unwrap_or(uia);
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
         let kids_request = Self::children_request(&uia).ok();
-        Ok(Win { uia, walker, kids_request, cache: HashMap::new(), next_id: 1, staged: None })
+        Ok(Win { uia, walker, kids_request, recent: Recent::new(), next_id: 1, staged: None })
     }
 
     /// A cache request for the control-view children of an element, with the properties in `CACHED`
@@ -75,11 +101,14 @@ impl Win {
 
     /// Children of `e` in the control view. The bool says whether they carry cached properties
     /// (one call for all of them) or came from the walker (one call per child, properties live).
-    fn children(&self, e: &UIElement) -> (Vec<UIElement>, bool) {
-        if let Some(req) = &self.kids_request
-            && let Ok(kids) = e.build_updated_cache(req).and_then(|c| c.get_cached_children())
-        {
-            return (kids, true);
+    /// Fails only if the application does not answer.
+    fn children(&self, e: &UIElement) -> Result<(Vec<UIElement>, bool)> {
+        if let Some(req) = &self.kids_request {
+            match e.build_updated_cache(req).and_then(|c| c.get_cached_children()) {
+                Ok(kids) => return Ok((kids, true)),
+                Err(err) if err.code() == TIMED_OUT => bail!("the application is not responding"),
+                Err(_) => {}
+            }
         }
         let mut kids = Vec::new();
         let mut cur = self.walker.get_first_child(e).ok();
@@ -87,7 +116,7 @@ impl Win {
             cur = self.walker.get_next_sibling(&k).ok();
             kids.push(k);
         }
-        (kids, false)
+        Ok((kids, false))
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -96,35 +125,168 @@ impl Win {
         id
     }
 
-    fn el(&self, params: &Value) -> Result<&UIElement> {
+    fn el(&self, params: &Value) -> Result<(u32, &UIElement, &Node)> {
         let id = params.get("id").and_then(Value::as_u64).context("missing id")? as u32;
-        self.cache.get(&id).with_context(|| format!("no element {id} (run `tree` again; ids last until the next tree)"))
+        let ((el, node), newest) = self.recent.find(|snap| snap.get(&id)).with_context(|| format!("no element {id}; run `tree` first"))?;
+        // Lists reuse their rows, so an element from an older tree may stand for something else now
+        if !newest && node.depth > 0 {
+            let role = el.get_control_type().map(|t| format!("{t:?}").to_lowercase()).unwrap_or_default();
+            if role != node.role || el.get_name().unwrap_or_default() != node.name {
+                return Err(stale(id, &format!("{} {:?}", node.role, node.name)));
+            }
+        }
+        Ok((id, el, node))
+    }
+
+    /// Bring a window to the front. Synthetic keys go to whatever is there.
+    fn bring_forward(&self, win: &UIElement) -> Result<()> {
+        let hwnd = win.get_native_window_handle().map_err(e)?.into();
+        if !input::bring_forward(hwnd) {
+            bail!("could not bring the window to the front, so no input was sent");
+        }
+        Ok(())
+    }
+
+    /// Bring the window named in the request, if there is one, to the front, ready for keys
+    fn aim_keys(&self, p: &Value) -> Result<()> {
+        if p.get("window").is_none() && p.get("pid").is_none() {
+            return Ok(());
+        }
+        self.bring_forward(&self.find_window(p).context("no keys were sent")?)
+    }
+
+    /// Give an element the keyboard focus, and check that it or something inside it has it
+    fn focus(&self, id: u32, el: &UIElement) -> Result<()> {
+        self.bring_forward(&self.window_of(el)?)?;
+        let asked = el.set_focus();
+        let focused = || {
+            if el.has_keyboard_focus().unwrap_or(false) {
+                return Some(());
+            }
+            let mut cur = self.uia.get_focused_element().ok()?;
+            for _ in 0..16 {
+                if self.uia.compare_elements(&cur, el).unwrap_or(false) {
+                    return Some(());
+                }
+                cur = self.walker.get_parent(&cur).ok()?;
+            }
+            None
+        };
+        if until(Duration::from_millis(500), focused).is_none() {
+            asked.map_err(e)?;
+            bail!("element #{id} did not take the keyboard focus");
+        }
+        Ok(())
+    }
+
+    fn set_value(&self, p: &Value) -> Result<Value> {
+        let v = p.get("value").and_then(Value::as_str).context("missing value")?;
+        let (id, el, node) = self.el(p)?;
+        let Ok(pat) = el.get_pattern::<UIValuePattern>() else {
+            bail!("element #{id} is a {}, which has no text to set; to choose from a list, `expand` it and `select` the item", node.role);
+        };
+        if pat.is_readonly().unwrap_or(false) {
+            bail!("element #{id} is read-only");
+        }
+        // A password field does not say what it holds
+        let secure = el.is_password().unwrap_or(false);
+        let read = || if secure { None } else { pat.get_value().ok() };
+        let before = read();
+        let result = |limit: u64| {
+            let judge = || Written::judge(v, before.as_deref(), read().as_deref());
+            until(Duration::from_millis(limit), || Some(judge()).filter(|w| secure || *w == Written::Yes)).unwrap_or_else(judge)
+        };
+        if pat.set_value(v).is_ok() {
+            let written = result(500);
+            if !matches!(written, Written::Unchanged) {
+                return written.reply(id);
+            }
+        }
+        // Type over it, as a person would
+        self.focus(id, el)?;
+        input::key_combo("ctrl+a")?;
+        if v.is_empty() { input::key_combo("backspace")? } else { input::type_text(v)? }
+        result(1500).reply(id)
+    }
+
+    fn type_text(&self, p: &Value, text: &str) -> Result<Value> {
+        let (id, el, _) = self.el(p)?;
+        self.focus(id, el)?;
+        let read = || el.get_pattern::<UIValuePattern>().ok().filter(|v| !v.is_readonly().unwrap_or(true)).and_then(|v| v.get_value().ok());
+        let before = read();
+        input::type_text(text)?;
+        // A newline may submit and clear the field, so an unchanged value proves nothing then
+        if before.is_some() && !text.is_empty() && !text.contains('\n') && !el.is_password().unwrap_or(false) {
+            until(Duration::from_millis(1500), || (read() != before).then_some(())).with_context(|| format!("typed, but the text of #{id} did not change"))?;
+        }
+        Ok(json!({ "ok": "typed" }))
+    }
+
+    fn toggle(&self, p: &Value) -> Result<Value> {
+        let (id, el, _) = self.el(p)?;
+        let pat = el.get_pattern::<UITogglePattern>().map_err(|_| anyhow!("element is not toggleable"))?;
+        let read = || pat.get_toggle_state().ok().map(|s| format!("{s:?}").to_lowercase());
+        let before = read();
+        pat.toggle().map_err(e)?;
+        match (until(Duration::from_secs(1), || read().filter(|s| Some(s) != before.as_ref())), before) {
+            (Some(now), _) => Ok(json!({ "ok": format!("toggled #{id} {now}") })),
+            (None, Some(before)) if read().is_some() => {
+                bail!("toggled #{id}, but it still reads {before}; re-run `tree` to see what the application did")
+            }
+            _ => Ok(json!({ "ok": format!("toggled #{id}, whose state cannot be read back"), "verified": false })),
+        }
+    }
+
+    fn expand(&self, p: &Value) -> Result<Value> {
+        let (id, el, _) = self.el(p)?;
+        let pat = el.get_pattern::<UIExpandCollapsePattern>().map_err(|_| anyhow!("element cannot expand"))?;
+        let open = p.get("collapse").and_then(Value::as_bool) != Some(true);
+        let word = if open { "expanded" } else { "collapsed" };
+        let shows = || pat.get_state().ok().map(|s| !matches!(s, ExpandCollapseState::Collapsed | ExpandCollapseState::LeafNode));
+        if open { pat.expand() } else { pat.collapse() }.map_err(e)?;
+        until(Duration::from_secs(1), || shows().filter(|s| *s == open)).with_context(|| format!("element #{id} could not be {word}"))?;
+        Ok(json!({ "ok": format!("#{id} {word}") }))
+    }
+
+    fn scroll_into_view(&self, p: &Value) -> Result<Value> {
+        let (id, el, _) = self.el(p)?;
+        let shows = || el.is_offscreen().ok().filter(|off| !off);
+        let Ok(pat) = el.get_pattern::<UIScrollItemPattern>() else {
+            bail!("element #{id} cannot be scrolled to; the application does not support it");
+        };
+        let asked = pat.scroll_into_view();
+        if until(Duration::from_secs(1), shows).is_none() {
+            asked.map_err(e)?;
+            bail!("asked to scroll to #{id}, but it is still out of view");
+        }
+        Ok(json!({ "ok": format!("#{id} is in view") }))
     }
 
     fn top_windows_cached(&self) -> Result<(Vec<UIElement>, bool)> {
         let root = self.uia.get_root_element().map_err(|e| anyhow!("{e}"))?;
-        Ok(self.children(&root))
+        self.children(&root)
     }
 
     fn find_window(&self, params: &Value) -> Result<UIElement> {
-        let title = params.get("window").and_then(Value::as_str).map(str::to_lowercase);
+        let title = params.get("window").and_then(Value::as_str);
         let pid = params.get("pid").and_then(Value::as_u64).map(|p| p as u32);
         if title.is_none() && pid.is_none() {
             bail!("give a window title (part of it) or a pid");
         }
         let (windows, cached) = self.top_windows_cached()?;
+        let mut named = Vec::new();
         for w in windows {
             let (name, wpid) = if cached {
                 (w.get_cached_name(), w.get_cached_process_id().ok().map(|p| p as u32))
             } else {
                 (w.get_name(), w.get_process_id().ok())
             };
-            let name = name.unwrap_or_default().to_lowercase();
-            if title.as_ref().is_none_or(|t| name.contains(t)) && pid.is_none_or(|p| wpid == Some(p)) {
-                return Ok(w);
+            if pid.is_none_or(|p| wpid == Some(p)) {
+                named.push((w, name.unwrap_or_default()));
             }
         }
-        bail!("no matching window (try `playdesk windows`)")
+        // A hanging application does not even tell its windows' names
+        pick_window(named, title.unwrap_or("")).ok_or_else(|| no_window(input::hung_apps()))
     }
 
     fn node(&self, e: &UIElement, id: u32, depth: u16) -> Node {
@@ -263,8 +425,9 @@ impl Win {
         let max_nodes = params.get("max").and_then(Value::as_u64).unwrap_or(400) as usize;
         let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
         let no_cache = params.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-        let mut cache = HashMap::new();
+        let mut snap = Snapshot::new();
         let mut nodes = Vec::new();
+        let mut hidden = 0;
         // The window itself is read live; everything below it arrives with its properties
         // already cached, one cross-process call per parent instead of about fifteen per element.
         let mut stack = vec![(win, 0u16, false)];
@@ -276,65 +439,54 @@ impl Win {
             }
             let offscreen = if cached { e.is_cached_offscreen() } else { e.is_offscreen() };
             if !all && depth > 0 && offscreen.unwrap_or(false) {
+                hidden += 1;
                 continue;
             }
             let id = self.alloc_id();
-            nodes.push(if cached { self.node_cached(&e, id, depth) } else { self.node(&e, id, depth) });
+            let node = if cached { self.node_cached(&e, id, depth) } else { self.node(&e, id, depth) };
+            nodes.push(node.clone());
             if depth < max_depth {
-                let (kids, kids_cached) = self.children(&e);
+                let (kids, kids_cached) = self.children(&e)?;
                 for k in kids.into_iter().rev() {
                     stack.push((k, depth + 1, kids_cached));
                 }
             }
-            cache.insert(id, e);
+            snap.insert(id, (e, node));
         }
         if no_cache {
-            self.staged = Some(cache);
+            self.staged = Some(snap);
         } else {
-            self.cache = cache;
+            self.recent.push(snap);
             self.staged = None;
         }
-        Ok(json!({ "nodes": nodes, "truncated": truncated }))
+        Ok(json!({ "nodes": nodes, "truncated": truncated, "hidden": hidden }))
     }
 
     fn windows(&mut self) -> Result<Value> {
-        self.cache.clear();
+        let mut snap = Snapshot::new();
         let mut out = Vec::new();
         let (windows, cached) = self.top_windows_cached()?;
         for w in windows {
             let id = self.alloc_id();
             let mut n = if cached { self.node_cached(&w, id, 0) } else { self.node(&w, id, 0) };
             n.actions.clear();
-            out.push(n);
-            self.cache.insert(id, w);
+            out.push(n.clone());
+            snap.insert(id, (w, n));
         }
+        self.recent.push(snap);
         Ok(json!({ "nodes": out }))
-    }
-
-    fn wait(&mut self, params: &Value) -> Result<Value> {
-        let text = params.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
-        let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000));
-        let start = Instant::now();
-        loop {
-            if let Ok(t) = self.tree(params) {
-                let hit = t["nodes"].as_array().into_iter().flatten().find(|n| {
-                    n["name"].as_str().is_some_and(|s| s.to_lowercase().contains(&text))
-                        || n["value"].as_str().is_some_and(|s| s.to_lowercase().contains(&text))
-                });
-                if let Some(n) = hit {
-                    return Ok(json!({ "found": n, "ms": start.elapsed().as_millis() as u64 }));
-                }
-            }
-            if start.elapsed() >= timeout {
-                bail!("`{text}` did not appear within {} ms", timeout.as_millis());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
     }
 }
 
-fn center(e: &UIElement) -> Result<(i32, i32)> {
-    let r = e.get_bounding_rectangle().map_err(|e| anyhow!("{e}"))?;
+/// Where to click an element; an error if it does not show, instead of a click on something else
+fn center(id: u32, el: &UIElement) -> Result<(i32, i32)> {
+    let r = el.get_bounding_rectangle().map_err(e)?;
+    if r.get_width() <= 0 || r.get_height() <= 0 {
+        bail!("element #{id} has no position on the screen; re-run `tree`, or use an action that needs none, such as `invoke`");
+    }
+    if el.is_offscreen().unwrap_or(false) {
+        bail!("element #{id} is out of view, so a click would hit something else; use `scroll-into-view` first");
+    }
     Ok((r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2))
 }
 
@@ -347,52 +499,37 @@ impl Platform for Win {
             "commit_staged" => {
                 let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
                 match self.staged.take() {
-                    Some(cache) if cache.contains_key(&id) => {
-                        self.cache = cache;
+                    Some(snap) if snap.contains_key(&id) => {
+                        self.recent.push(snap);
                         Ok(json!({ "ok": true }))
                     }
                     _ => bail!("staged snapshot is gone; run `tree`"),
                 }
             }
-            "wait" => self.wait(p),
             "invoke" => {
-                self.el(p)?.get_pattern::<UIInvokePattern>().map_err(|_| anyhow!("element has no invoke action; try `click`"))?.invoke().map_err(|e| anyhow!("{e}"))?;
+                self.el(p)?.1.get_pattern::<UIInvokePattern>().map_err(|_| anyhow!("element has no invoke action; try `click`"))?.invoke().map_err(e)?;
                 done("invoked")
             }
-            "set_value" => {
-                let v = p.get("value").and_then(Value::as_str).context("missing value")?;
-                self.el(p)?.get_pattern::<UIValuePattern>().map_err(|_| anyhow!("element has no value"))?.set_value(v).map_err(|e| anyhow!("{e}"))?;
-                done("value set")
-            }
-            "toggle" => {
-                self.el(p)?.get_pattern::<UITogglePattern>().map_err(|_| anyhow!("element is not toggleable"))?.toggle().map_err(|e| anyhow!("{e}"))?;
-                done("toggled")
-            }
-            "expand" => {
-                let pat = self.el(p)?.get_pattern::<UIExpandCollapsePattern>().map_err(|_| anyhow!("element cannot expand"))?;
-                if p.get("collapse").and_then(Value::as_bool).unwrap_or(false) {
-                    pat.collapse().map_err(|e| anyhow!("{e}"))?;
-                } else {
-                    pat.expand().map_err(|e| anyhow!("{e}"))?;
-                }
-                done("done")
-            }
+            "set_value" => self.set_value(p),
+            "toggle" => self.toggle(p),
+            "expand" => self.expand(p),
+            "scroll_into_view" => self.scroll_into_view(p),
             "select" => {
-                self.el(p)?.get_pattern::<UISelectionItemPattern>().map_err(|_| anyhow!("element is not selectable"))?.select().map_err(|e| anyhow!("{e}"))?;
+                self.el(p)?.1.get_pattern::<UISelectionItemPattern>().map_err(|_| anyhow!("element is not selectable"))?.select().map_err(e)?;
                 done("selected")
             }
-            "scroll_into_view" => {
-                self.el(p)?.get_pattern::<UIScrollItemPattern>().map_err(|_| anyhow!("element cannot scroll into view"))?.scroll_into_view().map_err(|e| anyhow!("{e}"))?;
-                done("scrolled")
-            }
             "focus" => {
-                self.el(p)?.set_focus().map_err(|e| anyhow!("{e}"))?;
+                let (id, el, _) = self.el(p)?;
+                self.focus(id, el)?;
                 done("focused")
             }
             "click" => {
                 let (x, y) = match (p.get("x").and_then(Value::as_i64), p.get("y").and_then(Value::as_i64)) {
                     (Some(x), Some(y)) => (x as i32, y as i32),
-                    _ => center(self.el(p)?)?,
+                    _ => {
+                        let (id, el, _) = self.el(p)?;
+                        center(id, el)?
+                    }
                 };
                 let ms = input::click(x, y, p.get("button").and_then(Value::as_str).unwrap_or("left"))?;
                 Ok(json!({ "ok": "clicked", "x": x, "y": y, "inject_ms": ms }))
@@ -400,12 +537,14 @@ impl Platform for Win {
             "type" => {
                 let t = p.get("text").and_then(Value::as_str).context("missing text")?;
                 if p.get("id").is_some() {
-                    self.el(p)?.set_focus().map_err(|e| anyhow!("{e}"))?;
+                    return self.type_text(p, t);
                 }
+                self.aim_keys(p)?;
                 input::type_text(t)?;
                 done("typed")
             }
             "key" => {
+                self.aim_keys(p)?;
                 input::key_combo(p.get("keys").and_then(Value::as_str).context("missing keys")?)?;
                 done("sent")
             }
@@ -414,7 +553,7 @@ impl Platform for Win {
                     std::env::temp_dir().join(format!("playdesk-{}.png", std::process::id())).to_string_lossy().into_owned()
                 });
                 let (win, crop) = if p.get("id").is_some() {
-                    let e = self.el(p)?;
+                    let (_, e, _) = self.el(p)?;
                     let r = e.get_bounding_rectangle().map_err(|e| anyhow!("{e}"))?;
                     (self.window_of(e)?, Some([r.get_left(), r.get_top(), r.get_width(), r.get_height()]))
                 } else {

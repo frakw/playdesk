@@ -10,6 +10,11 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
+#[cfg(windows)]
+const START_HINT: &str = "cannot reach the playdesk host (start it in the desktop session: `playdesk install`, or `playdesk host` for this time only)";
+#[cfg(not(windows))]
+const START_HINT: &str = "cannot reach the playdesk host (start it in a terminal of the desktop session and leave it running: `playdesk host`)";
+
 pub fn user_name() -> String {
     std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "user".into())
 }
@@ -61,7 +66,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect() -> Result<Client> {
-        let s = Stream::connect(pipe_name()?).context("cannot reach the playdesk host (start it in the desktop session: `playdesk install`)")?;
+        let s = Stream::connect(pipe_name()?).context(START_HINT)?;
         let mut c = Client { reader: BufReader::new(s), next_id: 1 };
         c.call("hello", serde_json::json!({ "token": read_token()? }))?;
         Ok(c)

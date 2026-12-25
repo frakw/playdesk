@@ -149,6 +149,9 @@ impl Android {
 
     fn node_center(&self, id: u32) -> Result<(i32, i32)> {
         let n = self.nodes.get(&id).with_context(|| format!("unknown element id {id}; run `tree` first"))?;
+        if n.rect[2] <= 0 || n.rect[3] <= 0 {
+            bail!("element {id} has no position on the screen; re-run `tree`");
+        }
         Ok((n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2))
     }
 
@@ -175,6 +178,21 @@ impl Android {
 }
 
 impl Platform for Android {
+    /// The probe runs inside the app on the device: reach it through a port forwarded by `adb`
+    fn probe(&mut self, app: &str, op: &str, params: &Value) -> Result<Value> {
+        let target = format!("localabstract:{}", playdesk_probe::android_socket_name(app));
+        let port: u16 = self.adb_text(&["forward", "tcp:0", &target])?.trim().parse().context("read the port `adb forward` chose")?;
+        let reply = std::net::TcpStream::connect(("127.0.0.1", port))
+            .map_err(anyhow::Error::from)
+            .and_then(|s| {
+                s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                playdesk_probe::query_probe_on(s, op, params.clone())
+            })
+            .with_context(|| format!("query playdesk-probe for `{app}` on the device"));
+        let _ = self.adb_text(&["forward", "--remove", &format!("tcp:{port}")]);
+        reply
+    }
+
     fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
         match method {
             "windows" => {
@@ -215,15 +233,17 @@ impl Platform for Android {
                 };
                 let start = Instant::now();
                 loop {
-                    if let Ok((nodes, _)) = self.dump_tree(400, true, true)
-                        && let Some(found) = nodes.into_iter().find(matches_text)
-                    {
+                    let read = self.dump_tree(400, true, true).map(|(nodes, _)| nodes.into_iter().find(matches_text));
+                    if let Ok(Some(found)) = read {
                         // Promote this same dump so the returned id is actionable right away,
                         // instead of dumping the hierarchy a second time.
                         self.commit_staged(found.id)?;
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
                     }
                     if start.elapsed() >= timeout {
+                        if let Err(e) = read {
+                            bail!("timed out waiting for `{text}` on Android: the screen could not be read: {e:#}");
+                        }
                         bail!("timed out waiting for `{text}` on Android");
                     }
                     std::thread::sleep(Duration::from_millis(400));

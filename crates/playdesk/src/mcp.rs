@@ -5,7 +5,7 @@
 
 use crate::host::{self, android::Android};
 use crate::pipe;
-use crate::proto::{self, Node};
+use crate::proto;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -41,7 +41,7 @@ impl Upstream {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         match self {
             Upstream::Local(c) => c.call(method, params),
-            Upstream::Android(a) => host::dispatch(a, method, &params),
+            Upstream::Android(a) => host::dispatch_action(a, method, params),
             Upstream::Ssh { stdin, stdout, next, .. } => {
                 let id = *next;
                 *next += 1;
@@ -97,24 +97,25 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str], h: Hints
 }
 
 fn tools() -> Vec<Value> {
-    let id = json!({ "type": "integer", "description": "element id from the last tree call" });
+    let id = json!({ "type": "integer", "description": "element id from a tree call" });
     let tree_gen = json!({ "type": "integer", "description": "optional tree_gen from the last tree call to guard against stale IDs" });
     let win = json!({ "type": "string", "description": "part of the window title" });
+    let front = json!({ "type": "string", "description": "part of the title of the window to bring forward first; without window or pid, input goes to whatever has the focus" });
     let app = json!({ "type": "string", "description": "app name passed to playdesk_probe::Probe::start(app)" });
-    vec![
+    let mut list = vec![
         tool("windows", "List top-level windows (title, pid, size).", json!({}), &[], READ),
-        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Includes tree_gen so stale IDs from concurrent clients are rejected.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include off-screen elements" } }), &[], READ),
+        tool("tree", "Accessibility tree of a window as compact text: one line per element with [id] role \"name\" value= states. Includes tree_gen so stale IDs from concurrent clients are rejected.", json!({ "window": win, "pid": { "type": "integer" }, "depth": { "type": "integer" }, "max": { "type": "integer" }, "all": { "type": "boolean", "description": "include elements scrolled out of view or otherwise off-screen" }, "full_text": { "type": "boolean", "description": "return names and values longer than 500 characters in full" } }), &[], READ),
         tool("wait", "Wait until an element whose name or value contains text appears in the window.", json!({ "text": { "type": "string" }, "window": win, "pid": { "type": "integer" }, "timeout_ms": { "type": "integer" } }), &["text"], READ),
         tool("invoke", "Activate an element (button, link, menu item) through accessibility. Works without a visible desktop.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
-        tool("set_value", "Set the text of an edit field through accessibility.", json!({ "id": id, "value": { "type": "string" }, "tree_gen": tree_gen }), &["id", "value"], ACT),
-        tool("toggle", "Toggle a checkbox or switch.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
+        tool("set_value", "Replace the text of an edit field. Succeeds only if the new text reads back. To choose from a pop-up list, invoke the list and then the item.", json!({ "id": id, "value": { "type": "string" }, "tree_gen": tree_gen }), &["id", "value"], ACT),
+        tool("toggle", "Toggle a checkbox or switch and report its new state.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
         tool("expand", "Expand (or collapse) a combo box, tree item or menu.", json!({ "id": id, "collapse": { "type": "boolean" }, "tree_gen": tree_gen }), &["id"], VIEW),
         tool("select", "Select a list or tab item.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
         tool("focus", "Move keyboard focus to an element.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], ACT),
         tool("scroll_into_view", "Scroll an element into view through accessibility.", json!({ "id": id, "tree_gen": tree_gen }), &["id"], VIEW),
         tool("click", "Mouse click / tap at an element's center or at screen x/y.", json!({ "id": id, "tree_gen": tree_gen, "x": { "type": "integer" }, "y": { "type": "integer" }, "button": { "type": "string", "enum": ["left", "right", "middle"] } }), &[], ACT),
-        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id, "tree_gen": tree_gen }), &["text"], ACT),
-        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" } }), &["keys"], ACT),
+        tool("type", "Type text into the focused element (or focus id first).", json!({ "text": { "type": "string" }, "id": id, "tree_gen": tree_gen, "window": front, "pid": { "type": "integer" } }), &["text"], ACT),
+        tool("key", "Press keys, e.g. \"ctrl+l\", \"enter\", \"alt+f4\", \"back\".", json!({ "keys": { "type": "string" }, "window": front, "pid": { "type": "integer" } }), &["keys"], ACT),
         tool("shot", "Screenshot of a window, screen, or one element, returned as an image. Use for visual checks, not for finding elements.", json!({ "window": win, "pid": { "type": "integer" }, "id": id, "tree_gen": tree_gen }), &[], READ),
         tool("launch", "Start a program in the desktop session (or Android package with --adb).", json!({ "cmd": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }), &["cmd"], ACT),
         tool("kill", "End a process and its children.", json!({ "pid": { "type": "integer" } }), &["pid"], KILL),
@@ -124,23 +125,20 @@ fn tools() -> Vec<Value> {
         tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
         tool("probe_state", "Read structured app state published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
         tool("probe_action", "Invoke a named semantic action registered in an app embedding `playdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"], ACT),
-    ]
+    ];
+    for t in list.iter_mut().filter(|t| t["name"].as_str().is_some_and(host::is_action)) {
+        t["inputSchema"]["properties"]["then_tree"] = json!({
+            "type": "boolean",
+            "description": "afterwards, wait for the window to settle and return its new tree and whether it `changed`; saves a tree call",
+        });
+    }
+    list
 }
 
 fn text_result(method: &str, v: &Value) -> String {
     match method {
-        "tree" | "windows" => {
-            let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).unwrap_or_default();
-            let mut s = proto::format_tree(&nodes);
-            if v["truncated"].as_bool() == Some(true) {
-                s.push_str("… (truncated; pass max or depth)\n");
-            }
-            if let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64) {
-                s.push_str(&format!("# tree_gen={tgen}\n"));
-            }
-            s
-        }
-        _ => serde_json::to_string(v).unwrap_or_default(),
+        "tree" | "windows" => proto::format_reply(v),
+        _ => proto::format_result(v),
     }
 }
 
@@ -182,7 +180,7 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "playdesk", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Drive native apps with text: call tree to see elements, act on [id]s with invoke/set_value/toggle/click, re-run tree to verify. Use probe_metrics/proc for performance numbers and shot only for visual checks.",
+                "instructions": "Drive native apps with text: call tree to see elements, act on [id]s with invoke/set_value/toggle/click, pass then_tree to an action to get the resulting tree with it, or re-run tree, to verify. Use probe_metrics/proc for performance numbers and shot only for visual checks.",
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -215,7 +213,6 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                     up.as_mut().unwrap().call(&host_method, args)
                 })();
                 if let Ok(ref v) = r
-                    && matches!(name.as_str(), "tree" | "windows" | "wait")
                     && let Some(tgen) = v.get("tree_gen").and_then(Value::as_u64)
                 {
                     last_tree_gen = Some(tgen);

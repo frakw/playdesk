@@ -4,7 +4,9 @@
 use anyhow::{Result, bail};
 use std::time::Instant;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::core::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
 fn send(inputs: &[INPUT]) -> Result<()> {
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
@@ -12,6 +14,46 @@ fn send(inputs: &[INPUT]) -> Result<()> {
         bail!("SendInput delivered {n} of {} events (is the session disconnected or locked? use accessibility actions instead)", inputs.len());
     }
     Ok(())
+}
+
+/// How many applications have a visible, titled window that has stopped handling events
+pub fn hung_apps() -> usize {
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the vector passed below, which outlives the enumeration
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && IsHungAppWindow(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                (*(found.0 as *mut std::collections::HashSet<u32>)).insert(pid);
+            }
+        }
+        true.into()
+    }
+    let mut found = std::collections::HashSet::<u32>::new();
+    // SAFETY: the callback only runs during this call
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut found) as isize)) };
+    found.len()
+}
+
+/// Bring a window, or the dialog it is showing, to the front; false if Windows did not allow it
+pub fn bring_forward(hwnd: HWND) -> bool {
+    // SAFETY: these calls accept any handle and fail for one that is no longer a window
+    let in_front = || unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == GetAncestor(hwnd, GA_ROOTOWNER) };
+    if in_front() {
+        return true;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            // Only the process that had the last input may do this, so make an input: one that
+            // means nothing to any application
+            let _ = send(&[vk(VIRTUAL_KEY(0xE8), false), vk(VIRTUAL_KEY(0xE8), true)]);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    super::until(std::time::Duration::from_secs(1), || in_front().then_some(())).is_some()
 }
 
 fn mouse(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -76,7 +118,7 @@ fn key_of(name: &str) -> Result<VIRTUAL_KEY> {
         "esc" | "escape" => VK_ESCAPE,
         "tab" => VK_TAB,
         "space" => VK_SPACE,
-        "backspace" => VK_BACK,
+        "backspace" | "back" => VK_BACK,
         "delete" | "del" => VK_DELETE,
         "up" => VK_UP,
         "down" => VK_DOWN,
@@ -84,8 +126,8 @@ fn key_of(name: &str) -> Result<VIRTUAL_KEY> {
         "right" => VK_RIGHT,
         "home" => VK_HOME,
         "end" => VK_END,
-        "pageup" => VK_PRIOR,
-        "pagedown" => VK_NEXT,
+        "pageup" | "pgup" => VK_PRIOR,
+        "pagedown" | "pgdn" => VK_NEXT,
         f if f.starts_with('f') && f.len() <= 3 && f[1..].parse::<u16>().is_ok_and(|x| (1..=24).contains(&x)) => VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>()? - 1),
         c if c.len() == 1 && c.as_bytes()[0].is_ascii_alphanumeric() => VIRTUAL_KEY(c.to_ascii_uppercase().as_bytes()[0] as u16),
         other => bail!("unknown key `{other}`"),

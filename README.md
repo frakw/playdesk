@@ -192,16 +192,18 @@ playdesk --adb invoke 1
 playdesk --adb shot --out android.png
 ```
 
-Element ids come from the most recent `tree` (or `wait`) and are never reused: an id from an older tree fails with `unknown element id` instead of acting on something else.
+Element ids come from `tree` (or `wait`) and are never reused. The host keeps the last 32 trees, so several agents can work in different windows at once; an id that is older than that, or whose element has become something else, is refused.
+
+Actions report what happened, not what was asked: `set` succeeds only if the new text reads back, `toggle` prints the state it ended up in, and `click` refuses an element that is out of view. Add `--then-tree` (MCP: `then_tree`) to any action to get the resulting tree with it, and whether anything changed.
 
 **Known limitations**
 
 - **Prefer `invoke` / `set` / `toggle` over `click`.** They go through accessibility and work without a visible, unlocked desktop. `click`, `type` and `key` send synthetic input, which Windows rejects on a locked or disconnected session.
 - **GTK 4 apps on Linux** report every element at position `0,0`, so `click <id>` lands in the wrong place there. Use `invoke`, or `click --x/--y`.
-- **`shot --window` on Linux** saves the whole screen, not just the window. `shot --id` crops to an element.
 - **`wait` re-reads the whole tree** on every poll, so on a slow tree (Linux, Android) it can return a second or more after the text appeared.
 - **Electron and Chromium apps on macOS** (tested with VS Code): the first `tree` of a newly started app takes about 3 s while the app builds its accessibility tree. The text inside VS Code's editor is not exposed; menus, tabs, the file list and panels are.
-- **`key` goes to the focused control.** Run `playdesk focus <id>` first.
+- **`key` goes to the focused control.** Pass `--window` to bring a window forward first, or run `playdesk focus <id>`.
+- **Choosing from a pop-up list** takes two steps: `invoke` (or `expand`) the list, then `invoke` (or `select`) the item. `set` does not work on it.
 
 ### 3. Connect as an MCP Server (Claude Desktop, Cursor, Antigravity)
 
