@@ -164,14 +164,19 @@ pub fn run(adb_serial: Option<Option<String>>) -> Result<()> {
     }
     let mut plat = platform(adb_serial)?;
     let listener = match ListenerOptions::new().name(pipe::pipe_name()?).create_sync() {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+        // A taken name is "address in use" on Unix and "access denied" on a Windows named pipe.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) => {
             if interprocess::local_socket::Stream::connect(pipe::pipe_name()?).is_ok() {
                 anyhow::bail!("a playdesk host is already running for {}", pipe::user_name());
+            }
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(e.into());
             }
             // Nobody answers: a host that was killed left its socket file behind (macOS, BSD).
             ListenerOptions::new().name(pipe::pipe_name()?).try_overwrite(true).create_sync()?
         }
-        r => r?,
+        Err(e) => return Err(e.into()),
+        Ok(l) => l,
     };
     // Only after the name is ours: a second host that fails to bind must not replace the
     // token the running host's clients are using.
