@@ -11,21 +11,30 @@
 //! - Custom semantic UI nodes (`nodes`)
 //! - Named application actions (`invoke_action`)
 //! - Structured key-value app state (`state`)
+//!
+//! In a browser (`wasm32-unknown-unknown`) there is no local socket. The probe is a function on
+//! the page instead, for Playwright or any other browser tool to call:
+//! `JSON.parse(__playdesk["<app>"]("state", "{}"))`. Its reply has either `result` or `error`.
 
 use anyhow::{Context, Result};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use interprocess::local_socket::GenericFilePath;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 use interprocess::local_socket::GenericNamespaced;
+#[cfg(not(target_arch = "wasm32"))]
 use interprocess::local_socket::{ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_arch = "wasm32")]
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FRAME_SAMPLES: usize = 600;
 const MAX_INPUT_SAMPLES: usize = 120;
@@ -222,9 +231,44 @@ impl Probe {
             log_tx: None,
         }));
 
-        #[cfg(unix)]
-        let sock_path = probe_socket_path(&app);
-        #[cfg(unix)]
+        let socket_label = Self::listen(&app, &inner)?;
+        Ok(Self { inner, socket_label })
+    }
+
+    /// Put the probe on the page as `globalThis.__playdesk[app]`
+    #[cfg(target_arch = "wasm32")]
+    fn listen(app: &str, inner: &Arc<Mutex<Inner>>) -> Result<String> {
+        use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+        let js = |e: JsValue| anyhow::anyhow!("publish playdesk-probe on the page: {e:?}");
+        let inner = inner.clone();
+        let query = Closure::<dyn Fn(String, Option<String>) -> String>::new(move |method: String, params: Option<String>| {
+            let params = params.as_deref().filter(|p| !p.is_empty()).map_or(Ok(Value::Null), serde_json::from_str);
+            let reply = params.context("bad json").and_then(|p| handle_request(&inner, &method, p));
+            match reply {
+                Ok(res) => json!({ "result": res }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+            .to_string()
+        });
+        let global = js_sys::global();
+        let key = JsValue::from_str("__playdesk");
+        let mut probes = js_sys::Reflect::get(&global, &key).map_err(js)?;
+        if !probes.is_object() {
+            probes = js_sys::Object::new().into();
+            js_sys::Reflect::set(&global, &key, &probes).map_err(js)?;
+        }
+        js_sys::Reflect::set(&probes, &JsValue::from_str(app), query.as_ref().unchecked_ref()).map_err(js)?;
+        // The page keeps the function for as long as it is open
+        query.forget();
+        Ok(format!("globalThis.__playdesk[\"{app}\"]"))
+    }
+
+    /// Serve the probe on its local socket or pipe from a background thread
+    #[cfg(not(target_arch = "wasm32"))]
+    fn listen(app: &str, inner: &Arc<Mutex<Inner>>) -> Result<String> {
+        #[cfg(all(unix, not(target_os = "android")))]
+        let sock_path = probe_socket_path(app);
+        #[cfg(all(unix, not(target_os = "android")))]
         {
             if let Some(parent) = sock_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -232,9 +276,9 @@ impl Probe {
             let _ = std::fs::remove_file(&sock_path);
         }
 
-        let name = probe_socket_name(&app)?;
+        let name = probe_socket_name(app)?;
         let listener = ListenerOptions::new().name(name).create_sync().context("create playdesk-probe listener")?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
@@ -245,17 +289,23 @@ impl Probe {
             .name(format!("playdesk-probe-{app}"))
             .spawn(move || {
                 for conn in listener.incoming().flatten() {
+                    #[cfg(target_os = "android")]
+                    if !android_peer_allowed(&conn) {
+                        continue;
+                    }
                     let _ = serve_client(conn, &bg);
                 }
             })
             .context("spawn playdesk-probe thread")?;
 
-        #[cfg(unix)]
+        #[cfg(target_os = "android")]
+        let socket_label = format!("localabstract:{}", android_socket_name(app));
+        #[cfg(all(unix, not(target_os = "android")))]
         let socket_label = sock_path.display().to_string();
         #[cfg(windows)]
         let socket_label = format!("\\\\.\\pipe\\playdesk-probe-{app}");
 
-        Ok(Self { inner, socket_label })
+        Ok(socket_label)
     }
 
     /// Location of the local socket / named pipe.
@@ -346,6 +396,8 @@ impl Probe {
                 .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("panic");
             probe.log("PANIC", "panic", format!("{payload} at {loc}"));
+            // Give the shipping thread time to send; a browser page has neither threads nor sleep
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(Duration::from_millis(150));
             prev(info);
         }));
@@ -410,16 +462,32 @@ fn post_client_logs(host_port: &str, base_path: &str, token: &str, meta: &Device
 }
 
 /// Client for querying a running `playdesk-probe` instance by app name.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn query_probe(app_name: &str, method: &str, params: Value) -> Result<Value> {
     let app = sanitize_app_name(app_name);
     let name = probe_socket_name(&app)?;
-    let mut stream = Stream::connect(name).with_context(|| format!("connect to playdesk-probe for `{app}`"))?;
+    let connected = Stream::connect(name);
+    // No such app on the Mac itself: try the iOS Simulator
+    #[cfg(target_os = "macos")]
+    let connected = connected.or_else(|e| {
+        let Some(home) = std::env::var_os("HOME") else { return Err(e) };
+        let sim = simulator_socket_path(home.as_ref(), &app).to_fs_name::<GenericFilePath>()?;
+        Stream::connect(sim).map_err(|_| e)
+    });
+    let stream = connected.with_context(|| format!("connect to playdesk-probe for `{app}`"))?;
+    query_probe_on(stream, method, params)
+}
+
+/// Send one query over an open connection to a probe, such as a port forwarded by `adb`.
+pub fn query_probe_on(mut stream: impl Read + Write, method: &str, params: Value) -> Result<Value> {
     let req = json!({ "id": 1, "method": method, "params": params });
     writeln!(stream, "{req}")?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        anyhow::bail!("the probe closed the connection (is the app running?)");
+    }
     let resp: Value = serde_json::from_str(&line).context("invalid probe response")?;
     if let Some(err) = resp.get("error").and_then(Value::as_str) {
         anyhow::bail!("{err}");
@@ -427,6 +495,7 @@ pub fn query_probe(app_name: &str, method: &str, params: Value) -> Result<Value>
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn serve_client(conn: Stream, inner: &Arc<Mutex<Inner>>) -> Result<()> {
     let mut r = BufReader::new(conn);
     let mut line = String::new();
@@ -501,20 +570,53 @@ pub fn sanitize_app_name(name: &str) -> String {
     if clean.is_empty() { "app".into() } else { clean }
 }
 
-#[cfg(unix)]
+/// Name of the abstract socket a probe listens on under Android, where an app has no
+/// directory that `adb` can also reach. Connect with `adb forward tcp:0 localabstract:<name>`.
+pub fn android_socket_name(app_name: &str) -> String {
+    format!("playdesk-probe-{}", sanitize_app_name(app_name))
+}
+
+/// Any app on the device can open an abstract socket, so accept only `adb` (shell or root) and
+/// the app itself.
+#[cfg(target_os = "android")]
+fn android_peer_allowed(conn: &Stream) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    const ROOT: u32 = 0;
+    const SHELL: u32 = 2000;
+    let Some(peer) = conn.peer_creds().ok().and_then(|c| c.euid()) else { return false };
+    let own = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    peer == ROOT || peer == SHELL || Some(peer) == own
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 fn probe_socket_path(app: &str) -> std::path::PathBuf {
+    // An app in the iOS Simulator is a process on the Mac, but its own temporary directory has
+    // a path too long for a socket. Use the Mac user's cache directory instead.
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none()
+        && let Some(home) = std::env::var_os("SIMULATOR_HOST_HOME")
+    {
+        return simulator_socket_path(home.as_ref(), app);
+    }
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("playdesk").join(format!("probe-{app}.sock"))
 }
 
+/// Where a probe inside the iOS Simulator listens, given the Mac user's home directory
+#[cfg(any(target_os = "macos", all(target_os = "ios", target_abi = "sim")))]
+fn simulator_socket_path(home: &std::path::Path, app: &str) -> std::path::PathBuf {
+    home.join("Library/Caches/playdesk").join(format!("sim-{app}.sock"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn probe_socket_name(app: &str) -> Result<Name<'static>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     {
         Ok(format!("playdesk-probe-{app}").to_ns_name::<GenericNamespaced>()?)
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         Ok(probe_socket_path(app).to_fs_name::<GenericFilePath>()?)
     }
