@@ -2,18 +2,81 @@
 
 [Website (playdesk.frakw.work)](https://playdesk.frakw.work) · [繁體中文](README.zh-TW.md)
 
-**Playwright for native apps — let an AI agent drive, inspect, measure, and verify Windows, Linux, macOS, Android, iOS, and Web apps over plain SSH, ADB, and a 6-platform build lab, text-first instead of screenshots.**
+**Let AI agents see and drive your [GPUI](https://www.gpui.rs) app.**
+
+GPUI draws every pixel itself, so Playwright has no DOM to hold on to. Playdesk reads your window through the operating system's accessibility tree, gives the agent a short text list of controls, and presses them by id. No screenshots, no guessing at coordinates, and the same commands on macOS, Windows and Linux.
 
 [![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
-[![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-![Linux](https://img.shields.io/badge/Linux-18181b?style=flat-square&logo=linux&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-18181b?style=flat-square&logo=windows&logoColor=38bdf8)
-![macOS](https://img.shields.io/badge/macOS-18181b?style=flat-square&logo=apple&logoColor=white)
-![Android](https://img.shields.io/badge/Android-18181b?style=flat-square&logo=android&logoColor=3ddc84)
-![iOS](https://img.shields.io/badge/iOS-18181b?style=flat-square&logo=ios&logoColor=white)
-![WebAssembly](https://img.shields.io/badge/Web_(WASM)-18181b?style=flat-square&logo=webassembly&logoColor=a78bfa)
+<p align="center">
+  <img src="docs/assets/gpui.gif" alt="playdesk lists the controls of a GPUI app as text, presses a filter, opens a task and ticks it off, each with one command" width="900">
+</p>
+
+<p align="center"><sub>A small demo app built with GPUI 0.3.0. Real commands and output; lines marked … are left out, and pauses are added for reading.</sub></p>
+
+## Use it with your GPUI app
+
+### 1. Label what the agent should see
+
+GPUI 0.3.0 on crates.io has accessibility built in. An element shows up once it has an `id` and a `role`:
+
+```rust
+div()
+    .id("save")
+    .role(Role::Button)
+    .aria_label("Save")
+    .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+    .child("Save")
+```
+
+An element with no role is invisible to playdesk, and to screen readers: the labels serve both.
+
+### 2. Install and start the host
+
+```bash
+cargo install --git https://github.com/frakw/playdesk playdesk
+playdesk host    # leave it running in the desktop session where your app is
+```
+
+macOS needs the Accessibility permission for your terminal, and Linux needs X11 and `xdotool`: see [what each platform needs](#platform-requirements). The `v0.1.2` downloads are older than this page and lack `--then-tree` and fixes for GPUI apps, so build from source for now.
+
+### 3. Drive it, or let your agent do it
+
+```bash
+playdesk tree --window "Notes"            # [3] button "Save"
+playdesk --then-tree invoke 3             # press it, and print the window afterwards
+playdesk wait "Saved" --window "Notes"
+```
+
+Every command also works on another machine with `--ssh my-win-box`, over the SSH you already have. To hand all this to an agent, add the MCP server:
+
+```bash
+claude mcp add playdesk -- playdesk mcp   # Claude Code; for other clients see below
+```
+
+Then ask for what you want checked: *"In the Notes window, press Save and make sure it says Saved."*
+
+### What has been tested with GPUI
+
+A scripted flow in a GPUI app that opens an item, checks it and goes back, ten runs on each platform, with development builds:
+
+| Where the app runs | What you add to the app | Result |
+| --- | --- | --- |
+| macOS, Windows, Linux (X11) | Labels only | 10/10 each |
+| iOS Simulator, Android emulator | [`playdesk-probe`](#embed-playdesk-probe) | 10/10 each |
+| Browser (WebAssembly) | `playdesk-probe`, called by your browser tool | 10/10 |
+
+On phones and in browsers the system sees a GPUI app as one blank view, so there the app has to publish its own state and actions through the probe. On the desktop the probe is optional and adds frame times. Not tested yet: real iPhones, Wayland, and Linux with a real GPU.
+
+### When to use something else
+
+- **A web page**: use Playwright.
+- **An app whose controls have no labels, and whose code you cannot change**: use a tool that works from screenshots.
+
+## Not only GPUI
+
+Anything that exposes an accessibility tree works the same way. The test suites cover AppKit, web views, GTK 3 and WPF, and [Quick Start](#quick-start) shows Android over `adb`. This repository also has [`playdesk-hub`](#6-platform-control-plane-playdesk-hub), a dashboard that builds and compares one app on six platforms.
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Playdesk driving Windows, Android, and live FPS telemetry from CLI and MCP" width="900">
@@ -150,6 +213,7 @@ cd playdesk
 cargo build --release --workspace
 ```
 
+<a id="platform-requirements"></a>
 **What each platform needs**
 
 | Platform | Requirements |
@@ -227,6 +291,8 @@ Actions report what happened, not what was asked: `set` succeeds only if the new
 ```
 
 `playdesk` drives the local desktop (start `playdesk host` there first), `--ssh` a remote one, `--adb` an Android device. In Claude Code the same servers can be added with `claude mcp add playdesk -- playdesk mcp`.
+
+<a id="embed-playdesk-probe"></a>
 
 ### 4. Embed `playdesk-probe` in self-drawn GPU apps (GPUI, egui, Skia)
 

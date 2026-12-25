@@ -2,18 +2,81 @@
 
 [官方網站 (playdesk.frakw.work)](https://playdesk.frakw.work) · [English](README.md)
 
-**給原生 App 用的 Playwright — 讓 AI 代理透過純 SSH 或 ADB，以「結構化文字優先」而非盲猜截圖的方式，統一驅動、量測並驗證 Windows、Linux、macOS、Android、iOS 與 Web 應用。**
+**讓 AI 看得到、也能操作你的 [GPUI](https://www.gpui.rs) App。**
+
+GPUI 的畫面全部自己畫，Playwright 沒有 DOM 可以抓。Playdesk 透過作業系統的無障礙樹讀取視窗，把控制項整理成一份簡短的文字清單交給 AI，再依編號操作。不用截圖、不用猜座標，macOS、Windows、Linux 都用同一套指令。
 
 [![CI](https://github.com/frakw/playdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/frakw/playdesk/actions/workflows/ci.yml)
-[![Release](https://github.com/frakw/playdesk/actions/workflows/release.yml/badge.svg)](https://github.com/frakw/playdesk/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-![Linux](https://img.shields.io/badge/Linux-18181b?style=flat-square&logo=linux&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-18181b?style=flat-square&logo=windows&logoColor=38bdf8)
-![macOS](https://img.shields.io/badge/macOS-18181b?style=flat-square&logo=apple&logoColor=white)
-![Android](https://img.shields.io/badge/Android-18181b?style=flat-square&logo=android&logoColor=3ddc84)
-![iOS](https://img.shields.io/badge/iOS-18181b?style=flat-square&logo=ios&logoColor=white)
-![WebAssembly](https://img.shields.io/badge/Web_(WASM)-18181b?style=flat-square&logo=webassembly&logoColor=a78bfa)
+<p align="center">
+  <img src="docs/assets/gpui.gif" alt="playdesk 把 GPUI App 的控制項列成文字，按下篩選、開啟工作項目再打勾，每一步都是一行指令" width="900">
+</p>
+
+<p align="center"><sub>用 GPUI 0.3.0 寫的小型示範 App。指令與輸出都是真的；標「…」的地方省略了幾行，停頓是為了方便閱讀而加的。</sub></p>
+
+## 用在你的 GPUI App
+
+### 1. 標註要讓 AI 看到的元素
+
+crates.io 上的 GPUI 0.3.0 已內建無障礙支援。元素只要有 `id` 和 `role` 就會出現：
+
+```rust
+div()
+    .id("save")
+    .role(Role::Button)
+    .aria_label("Save")
+    .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+    .child("Save")
+```
+
+沒有 `role` 的元素，playdesk 看不到，螢幕閱讀器也看不到；標註一次，兩邊都受用。
+
+### 2. 安裝並啟動 host
+
+```bash
+cargo install --git https://github.com/frakw/playdesk playdesk
+playdesk host    # 在 App 所在的桌面工作階段執行，並保持開著
+```
+
+macOS 需要把「輔助使用」權限授予你的終端機，Linux 需要 X11 與 `xdotool`，詳見[各平台需求](#platform-requirements)。`v0.1.2` 的下載檔比這份說明舊，沒有 `--then-tree`，也缺少針對 GPUI App 的修正，目前請從原始碼安裝。
+
+### 3. 自己操作，或交給 AI
+
+```bash
+playdesk tree --window "Notes"            # [3] button "Save"
+playdesk --then-tree invoke 3             # 按下去，並印出操作後的視窗
+playdesk wait "Saved" --window "Notes"
+```
+
+每個指令加上 `--ssh my-win-box`，就能透過現有的 SSH 操作另一台電腦。要交給 AI 使用，加入 MCP 伺服器即可：
+
+```bash
+claude mcp add playdesk -- playdesk mcp   # Claude Code；其他用戶端的設定見英文版 README
+```
+
+接著直接說要檢查什麼：「在 Notes 視窗按 Save，確認有顯示 Saved。」
+
+### GPUI 實測範圍
+
+用腳本在一個 GPUI App 裡開啟項目、確認內容再返回，每個平台各跑十次（開發版）：
+
+| App 執行的地方 | App 需要加什麼 | 結果 |
+| :--- | :--- | :--- |
+| macOS、Windows、Linux（X11） | 只要標註 | 各 10/10 |
+| iOS 模擬器、Android 模擬器 | [`playdesk-probe`](README.md#embed-playdesk-probe) | 各 10/10 |
+| 瀏覽器（WebAssembly） | `playdesk-probe`，由你的瀏覽器工具呼叫 | 10/10 |
+
+在手機與瀏覽器上，系統只把 GPUI App 看成一塊空白畫面，所以 App 必須透過探針公布自己的狀態與動作。桌面版的探針是選用的，可以多取得每格畫面的耗時。尚未測試：iPhone 實機、Wayland、使用實體 GPU 的 Linux。
+
+### 什麼時候該用別的工具
+
+- **網頁**：用 Playwright。
+- **控制項沒有標註，而且你改不了程式碼的 App**：用以截圖操作的工具。
+
+## 不只 GPUI
+
+任何提供無障礙樹的 App 都能用同樣的方式操作。測試涵蓋 AppKit、網頁元件（web view）、GTK 3 與 WPF，Android 則可透過 `adb` 操作，見[快速上手](#快速上手)。這個儲存庫另有 [`playdesk-hub`](#6-平台建置與對比中控台playdesk-hub)，可以在六個平台上建置並對照同一個 App。
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Playdesk 驅動 Windows、Android 與即時 FPS 探針示範" width="900">
@@ -114,6 +177,7 @@ cp crates/playdesk-hub/playdesk-hub.example.toml playdesk-hub.toml
 PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 ```
 
+<a id="platform-requirements"></a>
 **各平台需求**
 
 | 平台 | 需求 |
