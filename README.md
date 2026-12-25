@@ -62,16 +62,20 @@ Playdesk Win UIA (headless)     ████████████████
 
 ### OS accessibility tree vs. screenshot, measured
 
-Same task (find a control, then activate it), 10 runs per method, release builds: v0.1.1 for Linux, Android and Windows, `main` after v0.1.1 for macOS. The screenshot column is capture only: it leaves out the vision model that a real screenshot loop needs to turn pixels into coordinates.
+Same task (find a control, then activate it), 10 runs per method, release builds of v0.1.2. Linux, Android and Windows were measured twice and both medians are shown; none of the machines was idle. The screenshot column is capture only: it leaves out the vision model that a real screenshot loop needs to turn pixels into coordinates.
 
 | Target | `tree` capture (median) | `tree` payload | Screenshot capture (median) | Screenshot payload | Task success: `tree` + `invoke` / `shot` + `click` |
 | --- | --- | --- | --- | --- | --- |
-| Linux, GNOME Calculator (Xvfb, AT-SPI) | 1,131 ms | 3.9 KB text | 253 ms | 17.7 KB PNG | 10/10 / 10/10 |
-| Android 14 emulator, Settings (1080×2400) | 3,097 ms | 3.3 KB text | 1,656 ms | 150 KB PNG | 10/10 / 10/10 |
-| Windows 10, Calculator (locked, disconnected RDP session) | 915 ms | 1.5 KB text | 304 ms | 13.1 KB PNG | 10/10 / **0/10** |
+| Linux, GNOME Calculator (Xvfb, AT-SPI) | 811–1,004 ms | 3.5 KB text | 227–251 ms | 22.9 KB PNG (whole 1280×720 screen) | 10/10 / 10/10 |
+| Android 14 emulator, Settings (1080×2400) | 2,561–2,570 ms | 3.3 KB text | 1,160–1,185 ms | 150 KB PNG | 10/10 / 10/10 |
+| Windows 10, Calculator (connected session) | 660–693 ms | 1.5 KB text | 331–335 ms | 13.8 KB PNG | 10/10 / 10/10 |
 | macOS 27 on Apple M3, small AppKit form (12 elements) | 50 ms | 0.4 KB text | 200 ms | 180 KB PNG | 10/10 / 10/10 |
 
-What this shows: on Linux, Android and Windows reading the tree is **slower** than grabbing a PNG (2–4.5×), and the result is **4.5–46× smaller**; on macOS the tree is both faster (4×) and far smaller. Either way it already names every control, so no vision step is needed. On a locked or disconnected Windows session, accessibility actions keep working while synthetic input is rejected by the OS.
+What this shows: on Linux, Android and Windows reading the tree is **slower** than grabbing a PNG (about 2–4×), and the result is **6.6–45× smaller**; on macOS the tree is both faster (4×) and far smaller. Either way it already names every control, so no vision step is needed.
+
+On a **locked or disconnected Windows session** (measured on v0.1.1) `tree` + `invoke` still succeeded 10/10 while `shot` + `click` succeeded 0/10: accessibility actions keep working there, and the OS rejects synthetic input.
+
+Tree read time grows with the number of elements. On Windows, a File Explorer window with 294 elements takes about 1.8 s (5.5 s in v0.1.1).
 
 > **Methodology note**: Capture timings above measure **only** local IPC / UIA inspection time, **not** LLM or VLM model inference time. Token numbers are rough `bytes / 4` estimates on a compact demo window; complex production screens with hundreds of controls produce proportionally larger trees (controllable via `--depth` and `--max`). Vision token estimates follow standard high-detail 1080p image tiling (~1,105–2,000 tokens).
 
@@ -127,11 +131,11 @@ What this shows: on Linux, Android and Windows reading the tree is **slower** th
 
 ### 1. Download prebuilt binary or build from source
 
-Prebuilt `v0.1.1` binaries for Linux x86_64, Windows x86_64 and macOS Apple Silicon are on [GitHub Releases](https://github.com/frakw/playdesk/releases). On Linux:
+Prebuilt `v0.1.2` binaries for Linux x86_64, Windows x86_64 and macOS Apple Silicon are on [GitHub Releases](https://github.com/frakw/playdesk/releases). On Linux:
 
 ```bash
-curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.1/playdesk-linux-x86_64.tar.gz
-curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.1/SHA256SUMS.txt
+curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.2/playdesk-linux-x86_64.tar.gz
+curl -sLO https://github.com/frakw/playdesk/releases/download/v0.1.2/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf playdesk-linux-x86_64.tar.gz
 sudo install -m 755 playdesk /usr/local/bin/playdesk
@@ -150,7 +154,7 @@ cargo build --release --workspace
 
 | Platform | Requirements |
 | --- | --- |
-| **Linux** | An X11 desktop session with the accessibility bus (`at-spi2-core`, present on GNOME/KDE desktops). `xdotool` for `click` / `type` / `key`; `imagemagick` (`import`) or `scrot` for `shot`. glibc 2.35+ (Ubuntu 22.04, Debian 12 and newer). The `v0.1.1` binary was built against glibc 2.39 and prints a harmless `GLIBC_2.39 not found` warning on older systems. |
+| **Linux** | An X11 desktop session with the accessibility bus (`at-spi2-core`, present on GNOME/KDE desktops). `xdotool` for `click` / `type` / `key`; `imagemagick` (`import`) or `scrot` for `shot`. glibc 2.35+ (Ubuntu 22.04, Debian 12 and newer). |
 | **Windows** | Windows 10 or later. `playdesk install` registers a scheduled task that starts the host in your desktop session at logon. |
 | **macOS** | Grant Accessibility (and Screen Recording, for `shot`) to the app that runs `playdesk host` (your terminal, or whatever launched it), under System Settings → Privacy & Security. If the Accessibility entry is hard to find, `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` opens it. |
 | **Android** | `adb` on `PATH` and a device or emulator listed by `adb devices`. No host process is needed. |
@@ -194,6 +198,9 @@ Element ids come from the most recent `tree` (or `wait`) and are never reused: a
 
 - **Prefer `invoke` / `set` / `toggle` over `click`.** They go through accessibility and work without a visible, unlocked desktop. `click`, `type` and `key` send synthetic input, which Windows rejects on a locked or disconnected session.
 - **GTK 4 apps on Linux** report every element at position `0,0`, so `click <id>` lands in the wrong place there. Use `invoke`, or `click --x/--y`.
+- **`shot --window` on Linux** saves the whole screen, not just the window. `shot --id` crops to an element.
+- **`wait` re-reads the whole tree** on every poll, so on a slow tree (Linux, Android) it can return a second or more after the text appeared.
+- **Electron and Chromium apps on macOS** (tested with VS Code): the first `tree` of a newly started app takes about 3 s while the app builds its accessibility tree. The text inside VS Code's editor is not exposed; menus, tabs, the file list and panels are.
 - **`key` goes to the focused control.** Run `playdesk focus <id>` first.
 
 ### 3. Connect as an MCP Server (Claude Desktop, Cursor, Antigravity)

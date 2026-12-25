@@ -118,7 +118,7 @@ PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 
 | 平台 | 需求 |
 | :--- | :--- |
-| **Linux** | X11 桌面工作階段與無障礙匯流排（`at-spi2-core`）。`click`／`type`／`key` 需要 `xdotool`，`shot` 需要 `imagemagick` 或 `scrot`。glibc 2.35 以上；`v0.1.1` 的執行檔在較舊的系統上會印出無害的 `GLIBC_2.39 not found` 警告。 |
+| **Linux** | X11 桌面工作階段與無障礙匯流排（`at-spi2-core`）。`click`／`type`／`key` 需要 `xdotool`，`shot` 需要 `imagemagick` 或 `scrot`。glibc 2.35 以上（Ubuntu 22.04、Debian 12 及更新版本）。 |
 | **Windows** | Windows 10 以上。`playdesk install` 會建立排程工作，登入時在桌面工作階段啟動 host。 |
 | **macOS** | 在「系統設定 → 隱私權與安全性」授予執行 `playdesk host` 的 App（終端機，或啟動它的程式）「輔助使用」權限，`shot` 另需「螢幕錄製」。找不到「輔助使用」時，可用 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接開啟。 |
 | **Android** | `PATH` 上有 `adb`，且 `adb devices` 看得到裝置。不需要 host。 |
@@ -129,6 +129,9 @@ PLAYDESK_HUB_CONFIG=playdesk-hub.toml ./target/release/playdesk-hub
 
 - 優先使用 `invoke`／`set`／`toggle`：它們走無障礙介面，不需要可見、已解鎖的桌面。`click`、`type`、`key` 送出的是合成輸入，Windows 在鎖定或中斷連線的工作階段會拒絕。
 - Linux 上的 GTK 4 程式會把所有元素的位置回報為 `0,0`，`click <id>` 會點錯位置，請改用 `invoke` 或 `click --x/--y`。
+- Linux 上的 `shot --window` 會存下整個螢幕，不是只有該視窗；`shot --id` 則會裁切到該元素。
+- `wait` 每次輪詢都會重讀整棵樹，所以在讀取較慢的平台（Linux、Android）上，文字出現後可能要再等一秒以上才會回傳。
+- macOS 上的 Electron 與 Chromium 程式（以 VS Code 測試）：程式剛啟動後的第一次 `tree` 約需 3 秒，等它建立無障礙樹。VS Code 編輯器裡的文字讀不到；選單、分頁、檔案清單與面板可以。
 - `key` 會送到目前有焦點的控制項，請先執行 `playdesk focus <id>`。
 
 ---
