@@ -192,7 +192,16 @@ fn main() -> Result<()> {
         Cmd::Click { id, x, y, button } => ("click", json!({ "id": id, "x": x, "y": y, "button": button })),
         Cmd::Type { text, id } => ("type", json!({ "text": text, "id": id })),
         Cmd::Key { keys } => ("key", json!({ "keys": keys })),
-        Cmd::Shot { window, pid, id, out } => ("shot", json!({ "window": window, "pid": pid, "id": id, "path": out })),
+        Cmd::Shot { window, pid, id, out } => {
+            // The host writes the file, from its own working directory. On this machine make the
+            // path absolute so `-o shot.png` lands where the command was run; over SSH it stays
+            // as given, because it names a file on the other machine.
+            let out = match out {
+                Some(o) if cli.ssh.is_none() => Some(std::path::absolute(&o).map_or(o, |abs| abs.to_string_lossy().into_owned())),
+                o => o,
+            };
+            ("shot", json!({ "window": window, "pid": pid, "id": id, "path": out }))
+        }
         Cmd::Launch { cmd, args } => ("launch", json!({ "cmd": cmd, "args": args })),
         Cmd::Kill { pid } => ("kill", json!({ "pid": pid })),
         Cmd::Proc { pid, sample_ms } => ("proc", json!({ "pid": pid, "sample_ms": sample_ms })),
