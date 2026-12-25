@@ -7,7 +7,7 @@
 //! Query from another terminal:
 //!   playdesk metrics --app demo
 //!   playdesk app --app demo tree
-//!   playdesk app --app demo action navigate --args '{"route":"/settings"}'
+//!   playdesk app --app demo action --name navigate --args '{"route":"/settings"}'
 
 use serde_json::json;
 use playdesk_probe::{Probe, ProbeNode};
