@@ -1,35 +1,28 @@
-# Contributing to playdesk
+# Contributing
 
-Thank you for your interest in contributing to **playdesk**!
+Bug reports help most. Say which app and system you used, and paste what `playdesk tree` printed.
 
-## Development Setup
+To work on the code you need Rust 1.90 or newer:
 
-1. Install Rust 1.90 or newer via [rustup](https://rustup.rs/).
-2. Clone the repository:
-   ```bash
-   git clone https://github.com/frakw/playdesk.git
-   cd playdesk
-   ```
-3. Run tests and lints:
-   ```bash
-   cargo test --workspace
-   cargo clippy --workspace --all-targets -- -D warnings
-   ```
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
-## Project Layout
+Both must pass. Please do not run `cargo fmt`: the code is not formatted with it, and your change would drown in the diff.
 
-- `crates/playdesk`: Core CLI, Windows UI Automation host, Linux AT-SPI host, local pipe transport, SSH bridge, and MCP stdio server.
-- `crates/playdesk-hub`: Web control plane (`axum` + SSE), TOML configuration loader, and embedded macOS/Windows remote workers.
-- `lab/linux`: Headless Xvfb + D-Bus + AT-SPI container for Linux UI automation tests.
-- `lab/android`: Headless KVM Android emulator scripts and `uiautomator` text driver.
+| | |
+| --- | --- |
+| `crates/playdesk` | The command line, MCP server, and one driver per system in `src/host/` |
+| `crates/playdesk-hub` | The build server, and its macOS and Windows workers in `assets/` |
+| `crates/playdesk-probe` | The part that goes into an app |
+| `examples/gpui-tasks` | A GPUI app to try things on |
+| `lab/` | Linux and Android test environments |
 
-## Guidelines
+Three rules keep playdesk safe:
 
-- Keep `playdesk` text-first and local-only: never add network listeners to `playdesk host`.
-- Keep remote workers strictly allowlist-driven: workers must never execute arbitrary shell strings received over HTTP.
-- Never commit private hostnames, IP addresses, API tokens, signing certificates, or project-specific credentials.
-- Make sure `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass before opening a pull request.
+- `playdesk host` never opens a network port.
+- Workers only run scripts from the repository, never commands sent over the network.
+- No private hostnames, addresses, tokens or certificates in the repository.
 
-## License
-
-By contributing, you agree that your contributions will be dual-licensed under **MIT OR Apache-2.0**.
+Contributions are licensed under MIT or Apache-2.0, like the project.

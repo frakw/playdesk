@@ -1,6 +1,7 @@
 //! playdesk: let an AI agent drive and measure desktop & Android apps over SSH, with text instead of screenshots.
 
 mod host;
+mod hub;
 mod mcp;
 mod pipe;
 mod proto;
@@ -205,6 +206,49 @@ enum Cmd {
         #[arg(long)]
         args: Option<String>,
     },
+    /// Build the app on every platform through a `playdesk-hub`, and read its logs. Needs
+    /// PLAYDESK_HUB_TOKEN, and PLAYDESK_HUB_URL unless the hub is at http://127.0.0.1:8080
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubCmd {
+    /// List what the hub can build, how the last builds ended, and which machines are connected
+    Status,
+    /// Build, wait for the end, and print the output of builds that failed. Exits with an error
+    /// if any did
+    Build {
+        /// Target to build; without one, everything whose machine is connected
+        target: Option<String>,
+        /// Stop waiting after this long; the build goes on
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Print how a build is doing and the end of its output
+    Job {
+        job: String,
+        /// How many lines of output
+        #[arg(long, default_value_t = 60)]
+        tail: usize,
+        /// Wait up to this long for the build to end
+        #[arg(long, default_value_t = 0)]
+        wait_secs: u64,
+    },
+    /// Print logs and crashes that installed apps sent with `playdesk-probe`
+    Logs {
+        /// Part of the device name
+        #[arg(long)]
+        device: Option<String>,
+        /// `warn` for warnings and errors, `error` for errors and crashes
+        #[arg(long)]
+        level: Option<String>,
+        /// How many entries
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -224,6 +268,7 @@ fn main() -> Result<()> {
             let eff_bin = remote_bin.unwrap_or(cli.remote_bin);
             return mcp::run(eff_ssh, eff_bin, adb_opt);
         }
+        Cmd::Hub { cmd } => return run_hub(cmd, cli.json),
         Cmd::Windows => ("windows", json!({})),
         Cmd::Tree { window, pid, depth, max, all, full_text } => ("tree", json!({ "window": window, "pid": pid, "depth": depth, "max": max, "all": all, "full_text": full_text })),
         Cmd::Wait { text, window, pid, timeout_ms } => ("wait", json!({ "text": text, "window": window, "pid": pid, "timeout_ms": timeout_ms })),
@@ -306,6 +351,42 @@ fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         print!("{}", render(method, &v));
+    }
+    Ok(())
+}
+
+fn run_hub(cmd: HubCmd, as_json: bool) -> Result<()> {
+    let hub = hub::Hub::from_env()?;
+    let secs = std::time::Duration::from_secs;
+    let (v, text) = match cmd {
+        HubCmd::Status => {
+            let v = hub.status()?;
+            let text = hub::status_text(&v);
+            (v, text)
+        }
+        HubCmd::Build { target, wait_secs } => {
+            let v = hub.build(target.as_deref(), secs(wait_secs))?;
+            let text = hub::jobs_text(&v);
+            (v, text)
+        }
+        HubCmd::Job { job, tail, wait_secs } => {
+            let v = hub.job(&job, secs(wait_secs), tail)?;
+            let text = hub::jobs_text(&v);
+            (v, text)
+        }
+        HubCmd::Logs { device, level, limit } => {
+            let text = hub.logs(device.as_deref(), level.as_deref(), limit)?;
+            (json!({ "text": text }), hub::logs_text(text))
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{text}");
+    }
+    // So that a script stops at a build that failed, or that it stopped waiting for
+    if v["ok"] == false {
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -529,7 +610,8 @@ mod tests {
     #[test]
     fn every_command_and_option_has_a_help_text() {
         use clap::CommandFactory;
-        for cmd in Cli::command().get_subcommands() {
+        let cli = Cli::command();
+        for cmd in cli.get_subcommands().flat_map(|c| std::iter::once(c).chain(c.get_subcommands())) {
             assert!(cmd.get_about().is_some(), "{}", cmd.get_name());
             for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
                 assert!(arg.get_help().is_some(), "{} --{}", cmd.get_name(), arg.get_id());

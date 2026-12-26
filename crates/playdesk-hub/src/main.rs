@@ -1531,12 +1531,12 @@ async fn api_client_logs_query(
         let mut out = String::new();
         for e in entries.iter().rev() {
             out.push_str(&format!(
-                "{} [{}] [{} {} @{}] {}: {}\n",
+                "{} [{}] [{} {}{}] {}: {}\n",
                 e.ts.format("%H:%M:%S%.3f"),
                 e.level,
                 e.device_id,
                 e.platform,
-                e.build_commit,
+                if e.build_commit.is_empty() { String::new() } else { format!(" @{}", e.build_commit) },
                 e.tag,
                 e.msg
             ));
@@ -1840,8 +1840,14 @@ async fn local_runner_loop(state: Arc<HubState>) {
                         Err(_) => break,
                     }
                 }
-                let _ = h_out.await;
-                let _ = h_err.await;
+                // The rest of the output. A process that the script left behind keeps the pipe open,
+                // so do not wait for its end: the script is what decides when the job is over.
+                for reader in [h_out, h_err] {
+                    let stop = reader.abort_handle();
+                    if tokio::time::timeout(Duration::from_secs(3), reader).await.is_err() {
+                        stop.abort();
+                    }
+                }
                 let msg = if code == 0 { "Succeeded".into() } else { format!("Failed (exit {code})") };
                 (code, msg)
             }
@@ -2188,6 +2194,32 @@ mod tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.unwrap();
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// A build script may leave a process behind that keeps its output open (dbus, an emulator)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_ends_with_its_script_even_if_a_process_outlives_it() {
+        let tmp = std::env::temp_dir().join(format!("playdesk-hub-left-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
+        std::fs::write(tmp.join("scripts/build-linux.sh"), "sleep 20 &\necho built\nexit 3\n").unwrap();
+        let state = make_test_state(tmp.clone(), "t");
+        let job = serde_json::json!({ "id": "job-1", "target": "linux", "title": "", "runner": "local", "status": "queued", "commit": "", "created_at": Utc::now() });
+        state.jobs.lock().await.push(serde_json::from_value(job).unwrap());
+        let runner = tokio::spawn(local_runner_loop(state.clone()));
+        let ended = async {
+            loop {
+                let j = state.jobs.lock().await[0].clone();
+                if !matches!(j.status, JobStatus::Queued | JobStatus::Running) {
+                    break j;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let j = tokio::time::timeout(Duration::from_secs(12), ended).await.expect("the job never ended");
+        assert_eq!((j.status, j.exit_code, j.logs), (JobStatus::Failed, Some(3), vec!["built".to_string()]));
+        runner.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

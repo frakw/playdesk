@@ -6,7 +6,7 @@ use std::time::Instant;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::core::BOOL;
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetSystemMetrics, GWL_STYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_CAPTION, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
 fn send(inputs: &[INPUT]) -> Result<()> {
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
@@ -16,12 +16,31 @@ fn send(inputs: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-/// How many applications have a visible, titled window that has stopped handling events
+/// Visible windows that have a title bar, with their process, without asking them anything
+pub fn framed_windows() -> Vec<(isize, u32)> {
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the vector passed below, which outlives the enumeration
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                (*(found.0 as *mut Vec<(isize, u32)>)).push((hwnd.0 as isize, pid));
+            }
+        }
+        true.into()
+    }
+    let mut found = Vec::<(isize, u32)>::new();
+    // SAFETY: the callback only runs during this call
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut found) as isize)) };
+    found
+}
+
 pub fn minimized(hwnd: HWND) -> bool {
     // SAFETY: accepts any handle, and says no for one that is no longer a window
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
+/// How many applications have a visible, titled window that has stopped handling events
 pub fn hung_apps() -> usize {
     unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the vector passed below, which outlives the enumeration

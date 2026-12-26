@@ -1,0 +1,20 @@
+[hub]
+project_name = "Tasks"
+
+[[targets]]
+id = "linux"
+platform = "linux"
+label = "Linux: build and UI test"
+runner = "local"        # runs scripts/build-linux.sh
+
+[[targets]]
+id = "macos"
+platform = "macos"
+label = "macOS app"
+runner = "macos"        # needs no script: the worker runs `cargo build --release`
+
+[[targets]]
+id = "windows"
+platform = "windows"
+label = "Windows app"
+runner = "windows"      # needs no script either

@@ -5,6 +5,7 @@ use super::{BARE_WINDOW, MINIMIZED, Platform, Recent, Written, no_window, pick_w
 use crate::proto::Node;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use ::windows::Win32::Foundation::HWND;
@@ -60,10 +61,19 @@ pub struct Win {
     /// By window handle, the ids of elements read while that window was minimized
     /// (see `forget_minimized`)
     while_minimized: HashMap<isize, Vec<u32>>,
+    /// Windows that had time to draw, with their process (see `let_new_windows_draw`)
+    seen: RefCell<HashMap<isize, u32>>,
 }
 
 /// Elements of one tree walk, by id, with what they were at the time
 type Snapshot = HashMap<u32, (UIElement, Node)>;
+
+/// How long the first window of an application gets to draw before it is read. A small GPUI
+/// app that was read as it started came out whole in 0 of 5 starts with 150 ms, 4 of 7 with 300,
+/// 6 of 7 with 600, and 7 of 7 with a second.
+const NEW_APP: Duration = Duration::from_secs(1);
+/// The same for its other windows, which open faster
+const NEW_WINDOW: Duration = Duration::from_millis(300);
 
 /// UIA_E_TIMEOUT: the application did not answer in time
 const TIMED_OUT: i32 = 0x8013_1505_u32 as i32;
@@ -90,7 +100,9 @@ impl Win {
         let uia = impatient().unwrap_or(uia);
         let walker = uia.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
         let kids_request = Self::children_request(&uia).ok();
-        Ok(Win { uia, walker, kids_request, recent: Recent::new(), next_id: 1, staged: None, while_minimized: HashMap::new() })
+        // These have long been open
+        let seen = input::framed_windows().into_iter().collect();
+        Ok(Win { uia, walker, kids_request, recent: Recent::new(), next_id: 1, staged: None, while_minimized: HashMap::new(), seen: RefCell::new(seen) })
     }
 
     /// A cache request for the control-view children of an element, with the properties in `CACHED`
@@ -284,7 +296,26 @@ impl Win {
         Ok(json!({ "ok": format!("#{id} is in view") }))
     }
 
+    /// Wait a moment if a window has just appeared. UI Automation asks every window it lists for
+    /// its contents, and a GPUI window asked before it has drawn answers with its title bar only,
+    /// for as long as this process runs. Nothing tells from outside when it has drawn.
+    fn let_new_windows_draw(&self) {
+        let mut seen = self.seen.borrow_mut();
+        // Again, because another window may have opened meanwhile
+        for _ in 0..3 {
+            let now: HashMap<isize, u32> = input::framed_windows().into_iter().collect();
+            let new = now.iter().filter(|(w, _)| !seen.contains_key(w));
+            let wait = new.map(|(_, pid)| if seen.values().any(|p| p == pid) { NEW_WINDOW } else { NEW_APP }).max();
+            *seen = now;
+            match wait {
+                Some(t) => std::thread::sleep(t),
+                None => break,
+            }
+        }
+    }
+
     fn top_windows_cached(&self) -> Result<(Vec<UIElement>, bool)> {
+        self.let_new_windows_draw();
         let root = self.uia.get_root_element().map_err(|e| anyhow!("{e}"))?;
         self.children(&root)
     }

@@ -117,7 +117,9 @@ function Run-WindowsBuild([string]$JobId) {
     $tgz = Join-Path $tmp "source.tar.gz"
     try {
         Invoke-WebRequest -Uri "$HubUrl/api/source/repo.tar.gz" -Headers $Headers -OutFile $tgz -TimeoutSec 120 -UseBasicParsing
-        & tar -xzf $tgz -C $srcDir
+        # -m: files count as changed now. With the hub's times, cargo can take an edited file for an old one
+        # (edited during the last build, or the clocks differ) and hand back the previous program
+        & tar -xmzf $tgz -C $srcDir
         $env:PLAYDESK_OUT_DIR = $outDir
         $env:PLAYDESK_JOB_ID = $JobId
 

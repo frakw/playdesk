@@ -30,6 +30,8 @@ jobs:
           bash -n crates/playdesk-hub/assets/install-mac.sh
           bash -n bench/run.sh
           bash -n lab/linux/e2e.sh
+          bash -n examples/gpui-tasks/check.sh
+          bash -n examples/gpui-tasks/scripts/build-linux.sh
           sh -n lab/linux/run.sh
           sh -n lab/android/setup.sh
           sh -n lab/android/emu.sh

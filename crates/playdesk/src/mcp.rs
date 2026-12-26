@@ -4,6 +4,7 @@
 //! Supports local desktop hosts, remote hosts over SSH (`--ssh`), and Android devices (`--adb`).
 
 use crate::host::{self, android::Android};
+use crate::hub;
 use crate::pipe;
 use crate::proto;
 use anyhow::{Context, Result, bail};
@@ -82,6 +83,9 @@ const ACT: Hints = Hints { read_only: false, destructive: true, idempotent: fals
 /// Ends a local process; pid reuse means a repeat call may hit a different process.
 const KILL: Hints = Hints { read_only: false, destructive: true, idempotent: false, open_world: false };
 
+/// Runs the project's own build scripts on the hub's machines.
+const BUILD: Hints = Hints { read_only: false, destructive: false, idempotent: false, open_world: true };
+
 fn tool(name: &str, description: &str, props: Value, required: &[&str], h: Hints) -> Value {
     json!({
         "name": name,
@@ -125,6 +129,10 @@ fn tools() -> Vec<Value> {
         tool("probe_tree", "Read custom semantic UI nodes published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
         tool("probe_state", "Read structured app state published by an app embedding `playdesk-probe`.", json!({ "app": app }), &["app"], READ),
         tool("probe_action", "Invoke a named semantic action registered in an app embedding `playdesk-probe`.", json!({ "app": app, "name": { "type": "string" }, "args": { "type": "object" } }), &["app", "name"], ACT),
+        tool("hub_status", "What the playdesk-hub can build, how the last build of each target ended, and which machines are connected.", json!({}), &[], READ),
+        tool("hub_build", "Build the app on other platforms through the playdesk-hub, from the hub's checkout of the source. Failed builds come with the end of their output. Call it after changing code that other platforms compile.", json!({ "target": { "type": "string", "description": "a target from hub_status; without it, everything whose machine is connected" }, "wait_secs": { "type": "integer", "description": "how long to wait for the end (default 45, at most 600); after that use hub_job" } }), &[], BUILD),
+        tool("hub_job", "State of a hub build and the end of its output.", json!({ "job": { "type": "string" }, "tail": { "type": "integer", "description": "lines of output (default 60)" }, "wait_secs": { "type": "integer", "description": "wait up to this long for the build to end (default 0, at most 600)" } }), &["job"], READ),
+        tool("hub_logs", "Logs and crashes that installed apps, also on phones, sent to the hub through `playdesk-probe`.", json!({ "device": { "type": "string", "description": "part of the device name" }, "level": { "type": "string", "enum": ["info", "warn", "error"], "description": "warn and error include what is more severe" }, "limit": { "type": "integer" } }), &[], READ),
     ];
     for t in list.iter_mut().filter(|t| t["name"].as_str().is_some_and(host::is_action)) {
         t["inputSchema"]["properties"]["then_tree"] = json!({
@@ -133,6 +141,11 @@ fn tools() -> Vec<Value> {
         });
     }
     list
+}
+
+/// The tools a client sees: those for a hub only where one is set up
+fn listed(with_hub: bool) -> Vec<Value> {
+    tools().into_iter().filter(|t| with_hub || !t["name"].as_str().is_some_and(|n| n.starts_with("hub_"))).collect()
 }
 
 fn text_result(method: &str, v: &Value) -> String {
@@ -183,7 +196,7 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                 "instructions": "Drive native apps with text: call tree to see elements, act on [id]s with invoke/set_value/toggle/click, pass then_tree to an action to get the resulting tree with it, or re-run tree, to verify. Use probe_metrics/proc for performance numbers and shot only for visual checks.",
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": listed(hub::configured()) })),
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or_default().to_string();
                 let mut args = match prepare_args(&name, msg["params"].get("arguments")) {
@@ -195,6 +208,13 @@ pub fn run(ssh: Option<String>, remote_bin: String, adb: Option<Option<String>>)
                         continue;
                     }
                 };
+                if name.starts_with("hub_") {
+                    let (text, failed) = hub::tool(&name, &args).map_or_else(|e| (format!("error: {e:#}"), true), |t| (t, false));
+                    let reply = json!({ "content": [{ "type": "text", "text": text }], "isError": failed });
+                    writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": reply }))?;
+                    out.flush()?;
+                    continue;
+                }
                 let host_method = name.clone();
                 let uses_id = matches!(
                     name.as_str(),
@@ -253,6 +273,11 @@ mod tests {
     }
 
     #[test]
+    fn hub_tools_are_listed_only_with_a_hub() {
+        assert_eq!(super::listed(true).len(), super::listed(false).len() + 4);
+    }
+
+    #[test]
     fn shot_drops_path_and_forces_inline() {
         use serde_json::{Value, json};
         let args = json!({ "window": "Notepad", "path": "/tmp/x.png" });
@@ -278,7 +303,7 @@ mod tests {
     fn every_tool_declares_all_four_annotation_hints() {
         const HINTS: [&str; 4] = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
         let t = super::tools();
-        assert_eq!(t.len(), 22, "tool added or removed: classify its annotations");
+        assert_eq!(t.len(), 26, "tool added or removed: classify its annotations");
         for tool in &t {
             let name = tool["name"].as_str().unwrap();
             let ann = tool["annotations"].as_object().unwrap_or_else(|| panic!("{name}: no annotations"));
@@ -303,7 +328,7 @@ mod tests {
         read_only.sort_unstable();
         assert_eq!(
             read_only,
-            ["gpu", "probe_metrics", "probe_state", "probe_tree", "proc", "shot", "tree", "wait", "windows"]
+            ["gpu", "hub_job", "hub_logs", "hub_status", "probe_metrics", "probe_state", "probe_tree", "proc", "shot", "tree", "wait", "windows"]
         );
         for name in ["invoke", "set_value", "toggle", "select", "focus", "click", "type", "key", "launch", "kill", "probe_action"] {
             assert!(hint(name, "destructiveHint"), "{name} should be destructive");
@@ -312,6 +337,7 @@ mod tests {
         for name in ["expand", "scroll_into_view"] {
             assert!(!hint(name, "readOnlyHint") && !hint(name, "destructiveHint") && hint(name, "idempotentHint"));
         }
+        assert!(!hint("hub_build", "readOnlyHint") && !hint("hub_build", "destructiveHint") && !hint("hub_build", "idempotentHint"));
         assert!(hint("launch", "openWorldHint"));
         assert!(!hint("kill", "openWorldHint"));
     }

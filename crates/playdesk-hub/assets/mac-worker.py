@@ -226,7 +226,12 @@ class HubClient:
         src_dir = dest_dir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tgz, "r:gz") as tf:
-            tf.extractall(src_dir)
+            # Files count as changed now. With the hub's times, cargo can take an edited file for an old
+            # one (edited during the last build, or the clocks differ) and hand back the previous program
+            members = tf.getmembers()
+            for m in members:
+                m.mtime = time.time()
+            tf.extractall(src_dir, members)
         tgz.unlink(missing_ok=True)
         log_fn(f"Source snapshot extracted ({len(raw) / 1024:.0f} KB)")
         return src_dir
