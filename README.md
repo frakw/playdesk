@@ -71,6 +71,20 @@ A scripted flow in a GPUI app that opens an item, checks it and goes back, ten r
 
 On phones and in browsers the system sees a GPUI app as one blank view, so there the app has to publish its own state and actions through the probe. On the desktop the probe is optional and adds frame times. Not tested yet: real iPhones, Wayland, and Linux with a real GPU.
 
+#### Open-source apps, as released
+
+Five GPUI apps, downloaded from their release pages and not changed (Linux, X11, December 2026). The numbers count the controls that `tree` lists on the first screen:
+
+| App | Controls | Without a name | What we did with it |
+| --- | --- | --- | --- |
+| [Zedis](https://github.com/vicanso/zedis) 0.20.1 | 7 | 0 | Opened a dialog, filled in its fields |
+| [Flea](https://github.com/thisisgm/flea) 0.6.1 | 20 | 0 | Switched views, opened settings, changed folder |
+| [Athas](https://github.com/athasdev/athas) 0.21.3 | 24 | 0 | Switched to the dark theme, stepped through setup, opened the file tree |
+| [DBDelve](https://github.com/ShayanAbbas1/dbdelve) 0.9.0 | 16 | 15 | Opened a connection form, filled in a name. Its buttons work, but the agent cannot tell which is which |
+| [Zed](https://github.com/zed-industries/zed) 1.33.0 | 23 | 2 | Answered the trust dialog. Needs `ZED_EXPERIMENTAL_A11Y=1`; without it Zed exposes nothing |
+
+An agent sees what an app labels, so results differ by app and by screen: Athas's theme cards and the text in Zed's editor, for example, do not show up. Many apps get labels for free from [gpui-kit](https://github.com/longbridge/gpui-kit), whose buttons, inputs, tabs and tables set their roles.
+
 ### When to use something else
 
 - **A web page**: use Playwright.

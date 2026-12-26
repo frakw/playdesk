@@ -303,7 +303,10 @@ impl Lin {
             actions.push("expand".into());
         }
         let mut value = None;
-        if ifaces.contains(Interface::EditableText) && st.contains(State::Editable) {
+        let role = Self::role_of(&p).await;
+        // AccessKit (GPUI, egui) offers no EditableText; `set_value` types into such a field
+        let is_field = ifaces.contains(Interface::EditableText) || ["entry", "password_text"].contains(&role.as_str());
+        if is_field && st.contains(State::Editable) {
             actions.push("set_value".into());
         }
         if ifaces.contains(Interface::Text)
@@ -324,7 +327,6 @@ impl Lin {
                     actions.push("focus".into());
                 }
             }
-        let role = Self::role_of(&p).await;
         let name = p.name().await.unwrap_or_default();
         // Text that only repeats the name adds nothing
         if value.as_deref() == Some(name.as_str()) {
@@ -434,17 +436,26 @@ impl Lin {
         Ok((id, r, node))
     }
 
-    /// Where an element is now; an error if it has no place on the screen, which is not (0, 0)
-    async fn bounds(&self, id: u32, r: &ObjectRefOwned) -> Result<[i32; 4]> {
-        let p = self.proxy(r).await?;
-        let extents = match p.proxies().await.map_err(e)?.component().await {
-            Ok(c) => c.get_extents(CoordType::Screen).await.ok(),
-            Err(_) => None,
+    async fn extents(&self, r: &ObjectRefOwned) -> Option<[i32; 4]> {
+        let c = self.proxy(r).await.ok()?.proxies().await.ok()?.component().await.ok()?;
+        let (x, y, w, h) = c.get_extents(CoordType::Screen).await.ok()?;
+        (w > 0 && h > 0).then_some([x, y, w, h])
+    }
+
+    /// Where an element is now, and the X11 window that is measured from (`root` is the screen);
+    /// an error if it has no place, which is not (0, 0)
+    async fn bounds(&self, id: u32, r: &ObjectRefOwned) -> Result<([i32; 4], String)> {
+        let rect = self
+            .extents(r)
+            .await
+            .with_context(|| format!("element #{id} has no position on the screen; re-run `tree`, or use an action that needs none, such as `invoke`"))?;
+        // GPUI does not tell AccessKit where its window is. The window then has no extents, and
+        // everything in it is placed as if the window were at the corner of the screen.
+        let from = match self.window_of(r).await {
+            Some(win) if self.extents(&win).await.is_none() => self.x_window_of(&win).await?,
+            _ => "root".to_string(),
         };
-        extents
-            .filter(|(_, _, w, h)| *w > 0 && *h > 0)
-            .map(|(x, y, w, h)| [x, y, w, h])
-            .with_context(|| format!("element #{id} has no position on the screen; re-run `tree`, or use an action that needs none, such as `invoke`"))
+        Ok((rect, from))
     }
 
     /// The X11 window of the top-level window `win`
@@ -492,7 +503,8 @@ impl Lin {
         let focused = async || self.states_of(r).await.filter(|s| s.contains(State::Focused));
         if until(Duration::from_millis(500), focused).await.is_none() {
             front?;
-            bail!("element #{id} did not take the keyboard focus");
+            let hint = if node.actions.iter().any(|a| a == "set_value") { "; try `click` on it and then `type`" } else { "" };
+            bail!("element #{id} did not take the keyboard focus{hint}");
         }
         Ok(())
     }
@@ -686,17 +698,18 @@ impl Lin {
             }
             "proc" => procfs::process(p.get("pid").and_then(Value::as_u64).context("missing pid")? as u32, p.get("sample_ms").and_then(Value::as_u64).unwrap_or(1000)),
             "click" => {
-                let (x, y) = if p.get("id").is_some() {
+                let (x, y, from) = if p.get("id").is_some() {
                     let (id, r, _) = self.el(p).await?;
-                    let rect = self.bounds(id, r).await?;
+                    let (rect, from) = self.bounds(id, r).await?;
                     if !self.states_of(r).await.is_some_and(|s| s.contains(State::Showing)) {
                         bail!("element #{id} is out of view, so a click would hit something else; use `scroll-into-view` first");
                     }
-                    (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+                    (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2, from)
                 } else {
                     (
                         p.get("x").and_then(Value::as_i64).context("click needs id or x/y")? as i32,
                         p.get("y").and_then(Value::as_i64).context("click needs id or x/y")? as i32,
+                        "root".to_string(),
                     )
                 };
                 let btn = match p.get("button").and_then(Value::as_str).unwrap_or("left") {
@@ -704,16 +717,23 @@ impl Lin {
                     "middle" => "2",
                     _ => "1",
                 };
+                let (px, py) = (x.to_string(), y.to_string());
+                let mut to = vec!["mousemove"];
+                if from != "root" {
+                    to.extend(["--window", &from]);
+                }
+                to.extend([&px, &py, "click", btn]);
                 let st = Command::new("xdotool")
                     // No `--sync`: it waits for a pointer-motion event, which never arrives when the
                     // pointer is already at the target, so every repeated click stalled for ~15 s.
-                    .args(["mousemove", &x.to_string(), &y.to_string(), "click", btn])
+                    .args(to)
                     .status()
                     .context("run `xdotool` (install xdotool for synthetic mouse clicks on X11)")?;
                 if !st.success() {
                     bail!("xdotool click failed");
                 }
-                Ok(json!({ "ok": format!("clicked ({x}, {y})") }))
+                let place = if from == "root" { "" } else { " in its window" };
+                Ok(json!({ "ok": format!("clicked ({x}, {y}){place}") }))
             }
             "type" => {
                 let text = p.get("text").and_then(Value::as_str).context("missing text")?;
@@ -734,7 +754,8 @@ impl Lin {
             "shot" => {
                 let of = if p.get("id").is_some() {
                     let (id, r, _) = self.el(p).await?;
-                    ShotOf::Area(self.bounds(id, r).await?)
+                    let (rect, from) = self.bounds(id, r).await?;
+                    ShotOf::Area(rect, from)
                 } else if p.get("window").is_some() || p.get("pid").is_some() {
                     let win = self.find_window(p).await?;
                     ShotOf::Window(self.x_window_of(&win).await?)
@@ -769,7 +790,8 @@ enum ShotOf {
     Screen,
     /// An X11 window id
     Window(String),
-    Area([i32; 4]),
+    /// Part of an X11 window, or of the screen (`root`)
+    Area([i32; 4], String),
 }
 
 fn linux_shot(p: &Value, of: ShotOf) -> Result<Value> {
@@ -781,7 +803,7 @@ fn linux_shot(p: &Value, of: ShotOf) -> Result<Value> {
     let file = out_path.to_string_lossy();
     let ok = match of {
         ShotOf::Window(id) => tool("import", &["-window", &id, &file]).is_ok(),
-        ShotOf::Area([x, y, w, h]) => tool("import", &["-window", "root", "-crop", &format!("{w}x{h}+{x}+{y}"), "+repage", &file]).is_ok(),
+        ShotOf::Area([x, y, w, h], from) => tool("import", &["-window", &from, "-crop", &format!("{w}x{h}+{x}+{y}"), "+repage", &file]).is_ok(),
         ShotOf::Screen => {
             tool("import", &["-window", "root", &file]).is_ok() || tool("scrot", &["-o", &file]).is_ok() || tool("gnome-screenshot", &["-f", &file]).is_ok()
         }

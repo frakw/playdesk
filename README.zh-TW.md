@@ -71,6 +71,20 @@ claude mcp add playdesk -- playdesk mcp   # Claude Code；其他用戶端的設�
 
 在手機與瀏覽器上，系統只把 GPUI App 看成一塊空白畫面，所以 App 必須透過探針公布自己的狀態與動作。桌面版的探針是選用的，可以多取得每格畫面的耗時。尚未測試：iPhone 實機、Wayland、使用實體 GPU 的 Linux。
 
+#### 開源 App 實測（直接使用官方發佈版）
+
+從各專案的發佈頁下載五個 GPUI App，沒有做任何修改（Linux X11，2026 年 12 月）。數字是起始畫面上 `tree` 列出的可操作元件：
+
+| App | 元件數 | 沒有名稱 | 實際操作 |
+| :--- | :--- | :--- | :--- |
+| [Zedis](https://github.com/vicanso/zedis) 0.20.1 | 7 | 0 | 開啟對話框、填寫欄位 |
+| [Flea](https://github.com/thisisgm/flea) 0.6.1 | 20 | 0 | 切換檢視、開啟設定、切換資料夾 |
+| [Athas](https://github.com/athasdev/athas) 0.21.3 | 24 | 0 | 切換深色主題、進行設定步驟、開啟檔案樹 |
+| [DBDelve](https://github.com/ShayanAbbas1/dbdelve) 0.9.0 | 16 | 15 | 開啟連線表單、填入名稱。按鈕按得動，但 AI 分不出哪個是哪個 |
+| [Zed](https://github.com/zed-industries/zed) 1.33.0 | 23 | 2 | 回應信任提示。需設定 `ZED_EXPERIMENTAL_A11Y=1`，否則 Zed 不提供任何內容 |
+
+AI 只看得到 App 有標註的元素，所以結果會因 App 與畫面而異：例如 Athas 的佈景主題卡片、Zed 編輯區的文字就讀不到。使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 App 通常不必自己標註，它的按鈕、輸入框、分頁與表格都已設定 `role`。
+
 ### 什麼時候該用別的工具
 
 - **網頁**：用 Playwright。

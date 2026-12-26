@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 - 2026-12-26
+
+Fixes for GPUI apps on Linux, found by driving five open-source ones that were not changed in any way: Zed, Athas, DBDelve, Zedis and Flea. The [README](https://github.com/frakw/playdesk#open-source-apps-as-released) has the results.
+
+- `set` fills in GPUI text fields. It used to refuse them as "not a text field".
+- `click <id>` and `shot --id` find the element wherever the window is. GPUI reports positions as if its window were in the corner of the screen, so clicks landed beside the element. `invoke` was never affected.
+- If a field refuses the keyboard focus, the error says to `click` it and then `type`.
+
 ## 0.1.4 - 2026-12-26
 
 Fixes a gap that 0.1.3 described wrongly: on macOS, a GPUI window that other windows cover completely still looked empty.
