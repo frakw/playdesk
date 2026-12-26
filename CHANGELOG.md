@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.7 - 2026-12-26
+
+**On Android, an action no longer reports success without proof.** Found by using it on a GPUI app.
+
+- `set` and `type` read the text back. If the field did not take it, they fail and show what it holds. Text that `adb` cannot type, such as Chinese or accented letters, is refused before anything changes. `set` now replaces the old text; it used to add to it.
+- `toggle` reads the new state back, and switches show `on` or `off` as on the desktops, not `checked`.
+- `click` says that a tap alone proves nothing, and `--then-tree` no longer says `"changed": false` when the screen was only slow to change, or `true` when it could not be read.
+- `tree` never returns an earlier screen when the current one cannot be read, and two clients can read at the same time.
+- `wait` ends closer to its time limit.
+- `windows` shows the process id on every platform, for `proc` and `kill`. On Android the window is named `package/activity`, which `launch` takes.
+
 ## 0.1.6 - 2026-12-26
 
 **Your agent can now build on other machines.** `playdesk hub status`, `build`, `job` and `logs` use a [`playdesk-hub`](https://github.com/frakw/playdesk/tree/main/crates/playdesk-hub), and the MCP server has the same four as tools once `PLAYDESK_HUB_URL` or `PLAYDESK_HUB_TOKEN` is set. A failed build comes with the end of its output.

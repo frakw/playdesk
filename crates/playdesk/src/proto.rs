@@ -61,6 +61,8 @@ pub struct Node {
 /// Compact one-line-per-node rendering used by the CLI and MCP tools.
 pub fn format_tree(nodes: &[Node]) -> String {
     let mut out = String::new();
+    // A list of windows: say which process each belongs to, for `--pid`, `proc` and `kill`
+    let windows = nodes.iter().all(|n| n.depth == 0);
     for n in nodes {
         let indent = "  ".repeat(n.depth as usize);
         out.push_str(&format!("[{}] {indent}{}", n.id, n.role));
@@ -72,6 +74,9 @@ pub fn format_tree(nodes: &[Node]) -> String {
         }
         if n.depth == 0 || n.role == "window" {
             out.push_str(&format!(" {}x{}", n.rect[2], n.rect[3]));
+        }
+        if let Some(pid) = n.pid.filter(|_| windows) {
+            out.push_str(&format!(" pid={pid}"));
         }
         for s in &n.states {
             out.push(' ');

@@ -91,7 +91,7 @@ enum Cmd {
         #[arg(long)]
         pid: Option<u32>,
         /// Give up after this long
-        #[arg(long, default_value_t = 10_000)]
+        #[arg(long, alias = "timeout", default_value_t = 10_000)]
         timeout_ms: u64,
     },
     /// Activate an element (accessibility Invoke: buttons, links, menu items)

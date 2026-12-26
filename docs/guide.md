@@ -90,7 +90,7 @@ playdesk --ssh my-pc tree --window Tasks
 playdesk --adb tree
 ```
 
-On phones and in browsers the system sees a GPUI app as one blank picture. Add [`playdesk-probe`](../crates/playdesk-probe) there, so the app can publish its state and actions.
+On phones and in browsers the system usually sees a GPUI app as one blank picture. If `tree` shows nothing in it, add [`playdesk-probe`](../crates/playdesk-probe) there, so the app can publish its state and actions.
 
 ## Limits
 
@@ -98,5 +98,6 @@ On phones and in browsers the system sees a GPUI app as one blank picture. Add [
 - **macOS:** a GPUI app that other windows cover completely stops updating. playdesk marks the window `covered`; keep part of it visible.
 - **Linux:** X11 only for now. GTK 4 apps report every position as 0,0, so use `invoke` there, not `click`.
 - **Windows:** `click`, `type` and `key` do not work on a locked or disconnected session. The other actions do.
+- **Android:** one reading of the screen takes about 2 seconds and needs the screen to come to rest. `set` and `type` cannot write Chinese, accented letters or anything else outside plain ASCII.
 - **Pop-up lists:** open the list with `invoke`, then `invoke` the item. `set` does not choose from lists.
 - **VS Code and other Electron apps on macOS:** the first `tree` takes about 3 seconds, and the text in VS Code's editor cannot be read.

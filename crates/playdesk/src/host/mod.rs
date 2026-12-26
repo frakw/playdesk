@@ -404,6 +404,10 @@ fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &st
     }
     let before = call("tree", read.clone()).ok().map(|t| fingerprint(&t));
     let mut res = call(method, params.clone())?;
+    if let Some(obj) = res.as_object_mut() {
+        // About the action alone; `changed` says more
+        obj.remove("note");
+    }
     let start = Instant::now();
     let mut last = None;
     let (tree, changed) = loop {
@@ -417,7 +421,8 @@ fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &st
         }
         let seen = now.as_ref().ok().map(fingerprint);
         let changed = seen != before;
-        let settled = last.as_ref() == Some(&seen);
+        // Android reads only a screen that has come to rest, and takes seconds to do it
+        let settled = last.as_ref() == Some(&seen) || now.as_ref().is_ok_and(|t| t["settled"] == true);
         if (settled && (changed || start.elapsed() >= NO_CHANGE)) || start.elapsed() >= LIMIT {
             break (now, changed);
         }
@@ -427,6 +432,9 @@ fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &st
     match tree.as_ref().ok().filter(|_| !changed).and_then(|t| unseen_note(t, true)) {
         // It may well have changed, without showing it
         Some(note) => obj.insert("note".into(), json!(note)),
+        // Two readings are needed to compare. Only a window can be gone, which is a change;
+        // a single screen (Android) that gives no answer says nothing.
+        None if before.is_none() || (tree.is_err() && read.get("window").is_none() && read.get("pid").is_none()) => None,
         None => obj.insert("changed".into(), json!(changed)),
     };
     match tree {
@@ -845,6 +853,25 @@ mod tests {
         assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(true), &json!("count 1")));
         let res = invoke_then_tree(false);
         assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(false), &json!("count 0")));
+    }
+
+    #[test]
+    fn a_screen_that_cannot_be_read_is_not_reported_as_changed() {
+        let changed = |source: Value| {
+            let mut acted = false;
+            let mut call = |method: &str, _: Value| match method {
+                "tree" if acted => bail!("no answer"),
+                "tree" => Ok(json!({ "nodes": [{ "id": 1, "name": "a" }] })),
+                _ => {
+                    acted = true;
+                    Ok(json!({ "ok": "tapped" }))
+                }
+            };
+            act_then_tree(&mut call, "click", &json!({ "id": 1 }), &source).unwrap()
+        };
+        let screen = changed(json!({}));
+        assert!(screen.get("changed").is_none() && screen["tree_error"].is_string(), "{screen}");
+        assert_eq!(changed(json!({ "pid": 5 }))["changed"], true, "the window is gone");
     }
 
     #[test]

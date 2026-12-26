@@ -1,7 +1,7 @@
 //! Android driver over `adb`: exposes the exact same `Platform` protocol as Windows/Linux/macOS
 //! so `playdesk --adb`, `playdesk host --adb`, and `playdesk mcp --adb` share one unified interface.
 
-use crate::host::Platform;
+use crate::host::{Platform, Written, clip};
 use crate::proto::Node;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+const KEY_END: &str = "123";
+const KEY_DELETE: &str = "67";
 
 pub struct Android {
     adb_bin: String,
@@ -72,27 +75,50 @@ impl Android {
         Ok(out.stdout)
     }
 
-    fn dump_tree(&mut self, max_nodes: usize, include_all: bool, no_cache: bool) -> Result<(Vec<Node>, bool)> {
-        let mut xml = String::new();
-        for _ in 0..3 {
-            let _ = self.adb_text(&["shell", "uiautomator", "dump", "/sdcard/playdesk_ui.xml"]);
-            if let Ok(raw) = self.adb_text(&["shell", "cat", "/sdcard/playdesk_ui.xml"])
-                && raw.contains("<node ")
-            {
-                xml = raw;
-                break;
+    /// The screen as XML. `uiautomator` fails while the screen keeps changing, and when another one
+    /// runs; a file from an earlier time must not pass for the screen of now.
+    ///
+    /// One reading takes about 2 seconds, and `uiautomator` gives up after 10 if the screen does
+    /// not come to rest. With `within`, there is one attempt, stopped after that time or 3 seconds.
+    fn read_screen(&self, within: Option<Duration>) -> Result<String> {
+        let limit = within.map_or(15, |d| d.as_secs().clamp(3, 15));
+        // Android 7 and older have no `timeout`
+        let read = format!(
+            "f=/sdcard/playdesk_ui_$$.xml; rm -f $f; t=\"timeout {limit}\"; command -v timeout >/dev/null || t=; $t uiautomator dump $f 2>&1 || echo \"exit $?\"; cat $f 2>/dev/null; rm -f $f"
+        );
+        let start = Instant::now();
+        let restless = |why: &str| why.contains("idle state") || why.ends_with("exit 124") || why.ends_with("exit 143");
+        let why = loop {
+            // An error here is `adb` failing: no device
+            let out = self.adb_text(&["shell", &read]).context("the screen could not be read")?;
+            if out.contains("<node ") {
+                return Ok(out.split_once("<hierarchy").map_or_else(String::new, |(_, x)| format!("<hierarchy{x}")));
+            }
+            // A quick failure is worth another attempt: another reader was in the way, or the
+            // screen is between two activities
+            if within.is_some() || restless(out.trim()) || start.elapsed() > Duration::from_secs(4) {
+                break out.trim().to_string();
             }
             std::thread::sleep(Duration::from_millis(300));
+        };
+        if restless(&why) {
+            bail!("the screen could not be read because it never stops changing (an animation, a video or a progress bar?)");
         }
-        if xml.is_empty() {
-            bail!("uiautomator dump returned empty hierarchy (is an Android device or emulator online?)");
-        }
+        bail!("the screen could not be read: {}", if why.is_empty() { "uiautomator gave no answer" } else { &why })
+    }
+
+    fn dump_tree(&mut self, max_nodes: usize, include_all: bool, no_cache: bool) -> Result<(Vec<Node>, bool)> {
+        let xml = self.read_screen(None)?;
+        self.number_tree(&xml, max_nodes, include_all, no_cache)
+    }
+
+    fn number_tree(&mut self, xml: &str, max_nodes: usize, include_all: bool, no_cache: bool) -> Result<(Vec<Node>, bool)> {
         // Lock per-device cache across processes (e.g. concurrent `--adb` CLI and `--adb mcp`),
         // reload the latest `next_id`, number nodes monotonically, and atomically persist.
         let _lock = acquire_cache_lock(&self.cache_path)?;
         let (_, disk_next_id) = load_node_cache(&self.cache_path);
         let start_id = self.next_id.max(disk_next_id).max(1);
-        let all_nodes = parse_uiautomator_xml_from(&xml, include_all, start_id);
+        let all_nodes = parse_uiautomator_xml_from(xml, include_all, start_id);
         let truncated = all_nodes.len() > max_nodes;
         let nodes: Vec<Node> = all_nodes.into_iter().take(max_nodes).collect();
         if let Some(max_seen) = nodes.iter().map(|n| n.id).max() {
@@ -147,6 +173,117 @@ impl Android {
         Ok(json!({ "ok": format!("tapped ({x}, {y})") }))
     }
 
+    /// Tap an element. The tap is all that is known: the application may not react, or be
+    /// somewhere else than it says.
+    fn tap(&self, x: i32, y: i32) -> Result<Value> {
+        let mut res = self.tap_xy(x, y)?;
+        res["note"] = json!("this does not say whether the app reacted; `then_tree` (`--then-tree`) does");
+        Ok(res)
+    }
+
+    fn tap_element(&self, id: u32) -> Result<Value> {
+        let (x, y) = self.node_center(id)?;
+        self.tap(x, y)
+    }
+
+    /// Tap a switch or check box and read its new state
+    fn toggle(&mut self, id: u32) -> Result<Value> {
+        let was = self.nodes.get(&id).cloned().with_context(|| format!("unknown element id {id}; run `tree` first"))?;
+        let state = |n: &Node| n.states.iter().find(|s| ["on", "off"].contains(&s.as_str())).cloned();
+        let Some(before) = state(&was) else { return self.tap_element(id) };
+        let (x, y) = self.node_center(id)?;
+        self.tap_xy(x, y)?;
+        let mut now = None;
+        for _ in 0..2 {
+            now = self.look().and_then(|nodes| same_element(&nodes, &was).and_then(state));
+            if now.as_ref() != Some(&before) {
+                break;
+            }
+        }
+        match now {
+            Some(now) if now != before => Ok(json!({ "ok": format!("toggled #{id} {now}") })),
+            Some(_) => bail!("tapped #{id} at ({x}, {y}), but it is still {before}; if its position is wrong, `click --x --y` can reach it"),
+            None => Ok(json!({ "ok": format!("tapped #{id}, whose state cannot be read back"), "verified": false })),
+        }
+    }
+
+    /// The screen for checking an action; `None` if it cannot be read
+    fn look(&mut self) -> Option<Vec<Node>> {
+        self.dump_tree(usize::MAX, true, true).ok().map(|(nodes, _)| nodes)
+    }
+
+    /// Type into the element `id`, or where the focus is, and read the text back. `replace` puts
+    /// the text in place of what the field holds.
+    fn write_text(&mut self, id: Option<u32>, text: &str, replace: bool) -> Result<Value> {
+        let escaped = escape_android_input_text(text)?;
+        if let Some(c) = text.chars().find(|c| !c.is_ascii()) {
+            bail!("Android's `input` cannot type {c:?}, only unaccented Latin letters, digits and signs; nothing was changed");
+        }
+        let mut to = id.map_or("the focused field".to_string(), |id| format!("#{id}"));
+        let cached = match id {
+            Some(id) => {
+                let node = self.nodes.get(&id).cloned().with_context(|| format!("unknown element id {id}; run `tree` first"))?;
+                let (x, y) = self.node_center(id)?;
+                self.tap_xy(x, y)?;
+                std::thread::sleep(Duration::from_millis(150));
+                Some(node)
+            }
+            None => None,
+        };
+        let was = match cached {
+            // Replaced text is judged by what the field reads afterwards alone
+            Some(node) if replace && is_field(&node) => Some(node),
+            // Added text is judged against what the field reads now, which an earlier tree does
+            // not tell; and an element that is no field may have put the focus in one
+            cached => {
+                let nodes = self.look().unwrap_or_default();
+                let tapped = cached.as_ref().filter(|n| is_field(n)).and_then(|n| same_element(&nodes, n));
+                let field = tapped.or_else(|| focused_field(&nodes)).cloned();
+                if let (Some(id), true) = (id, field.is_some() && cached.as_ref().is_some_and(|n| !is_field(n))) {
+                    to = format!("the focused field (#{id} is not a field)");
+                }
+                field
+            }
+        };
+        let mut field = None;
+        let mut held = was.as_ref().map_or(0, |n| n.name.chars().count());
+        for attempt in 0..2 {
+            if replace || id.is_some() {
+                // The tap put the cursor in the middle of the text
+                self.adb_text(&["shell", "input", "keyevent", KEY_END])?;
+            }
+            if replace {
+                // All in one call, because each takes a moment to start
+                for part in vec![KEY_DELETE; held].chunks(200) {
+                    self.adb_text(&[&["shell", "input", "keyevent"], part].concat())?;
+                }
+            }
+            if !text.is_empty() {
+                self.adb_text(&["shell", "input", "text", &escaped])?;
+            }
+            for _ in 0..2 {
+                field = self.look().and_then(|nodes| written_field(&nodes, was.as_ref()).cloned());
+                if field.as_ref().is_none_or(|f| written(text, was.as_ref(), f, replace) == Written::Yes) {
+                    break;
+                }
+            }
+            // The field held more than the tree said, so some of it is left: clear what it holds now
+            match &field {
+                Some(f) if replace && attempt == 0 && matches!(written(text, was.as_ref(), f, replace), Written::Other(_)) => held = f.name.chars().count(),
+                _ => break,
+            }
+        }
+        let unchecked = || Ok(json!({ "ok": format!("text sent to {to}, which cannot be read back to check"), "verified": false }));
+        let Some(field) = field else { return unchecked() };
+        match written(text, was.as_ref(), &field, replace) {
+            Written::Yes if replace => Ok(json!({ "ok": format!("value of {to} set") })),
+            Written::Yes => Ok(json!({ "ok": format!("typed into {to}") })),
+            Written::Unreadable => unchecked(),
+            Written::Other(now) => bail!("{to} now reads {:?} instead of the given text", clip(&now)),
+            Written::Unchanged => bail!("{to} did not take the text; it still reads {:?}. The app may only accept text from an on-screen keyboard, or the tap missed the field", clip(&field.name)),
+        }
+    }
+
     fn node_center(&self, id: u32) -> Result<(i32, i32)> {
         let n = self.nodes.get(&id).with_context(|| format!("unknown element id {id}; run `tree` first"))?;
         if n.rect[2] <= 0 || n.rect[3] <= 0 {
@@ -155,7 +292,8 @@ impl Android {
         Ok((n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2))
     }
 
-    fn current_activity(&self) -> (String, [i32; 4]) {
+    /// What is in front as `package/activity`, which `launch` takes, with its process and the screen
+    fn current_activity(&self) -> (String, Option<u32>, [i32; 4]) {
         let size_out = self.adb_text(&["shell", "wm", "size"]).unwrap_or_default();
         let (mut w, mut h) = (1080, 2400);
         if let Some(dim) = size_out.lines().rev().find_map(|l| l.split(':').nth(1)) {
@@ -171,9 +309,10 @@ impl Android {
         let focused = act_out
             .lines()
             .find(|l| l.contains("mResumedActivity") || l.contains("topResumedActivity"))
-            .map(|l| l.trim().to_string())
-            .unwrap_or_else(|| "Android Screen".into());
-        (focused, [0, 0, w, h])
+            .and_then(|l| l.split_whitespace().find(|w| w.contains('/')))
+            .map(|w| w.trim_end_matches('}').to_string());
+        let pid = focused.as_ref().and_then(|f| self.adb_text(&["shell", "pidof", f.split('/').next()?]).ok()?.split_whitespace().next()?.parse().ok());
+        (focused.unwrap_or_else(|| "Android Screen".into()), pid, [0, 0, w, h])
     }
 }
 
@@ -196,7 +335,7 @@ impl Platform for Android {
     fn handle(&mut self, method: &str, p: &Value) -> Result<Value> {
         match method {
             "windows" => {
-                let (title, rect) = self.current_activity();
+                let (title, pid, rect) = self.current_activity();
                 let id = self.alloc_window_id()?;
                 let node = Node {
                     id,
@@ -208,7 +347,7 @@ impl Platform for Android {
                     rect,
                     states: vec![],
                     actions: vec![],
-                    pid: None,
+                    pid,
                 };
                 Ok(json!({ "nodes": [node] }))
             }
@@ -222,7 +361,8 @@ impl Platform for Android {
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let no_cache = p.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
                 let (nodes, truncated) = self.dump_tree(max, all, no_cache)?;
-                Ok(json!({ "nodes": nodes, "truncated": truncated }))
+                // `uiautomator` reads only once the screen has been still for a moment
+                Ok(json!({ "nodes": nodes, "truncated": truncated, "settled": true }))
             }
             "wait" => {
                 let text = p.get("text").and_then(Value::as_str).context("missing text")?.to_lowercase();
@@ -233,7 +373,7 @@ impl Platform for Android {
                 };
                 let start = Instant::now();
                 loop {
-                    let read = self.dump_tree(400, true, true).map(|(nodes, _)| nodes.into_iter().find(matches_text));
+                    let read = self.read_screen(Some(timeout.saturating_sub(start.elapsed()))).and_then(|xml| self.number_tree(&xml, 400, true, true)).map(|(nodes, _)| nodes.into_iter().find(matches_text));
                     if let Ok(Some(found)) = read {
                         // Promote this same dump so the returned id is actionable right away,
                         // instead of dumping the hierarchy a second time.
@@ -242,26 +382,22 @@ impl Platform for Android {
                     }
                     if start.elapsed() >= timeout {
                         if let Err(e) = read {
-                            bail!("timed out waiting for `{text}` on Android: the screen could not be read: {e:#}");
+                            bail!("timed out waiting for `{text}` on Android: {e:#}");
                         }
                         bail!("timed out waiting for `{text}` on Android");
                     }
                     std::thread::sleep(Duration::from_millis(400));
                 }
             }
-            "invoke" | "toggle" | "select" | "focus" => {
-                let id = p.get("id").and_then(Value::as_u64).context("missing id")? as u32;
-                let (x, y) = self.node_center(id)?;
-                self.tap_xy(x, y)
-            }
+            "invoke" | "select" | "focus" => self.tap_element(p.get("id").and_then(Value::as_u64).context("missing id")? as u32),
+            "toggle" => self.toggle(p.get("id").and_then(Value::as_u64).context("missing id")? as u32),
             "click" => {
                 if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let (x, y) = self.node_center(id as u32)?;
-                    self.tap_xy(x, y)
+                    self.tap_element(id as u32)
                 } else {
                     let x = p.get("x").and_then(Value::as_i64).context("click needs id or x/y")? as i32;
                     let y = p.get("y").and_then(Value::as_i64).context("click needs id or x/y")? as i32;
-                    self.tap_xy(x, y)
+                    self.tap(x, y)
                 }
             }
             "set_value" | "type" => {
@@ -270,14 +406,7 @@ impl Platform for Android {
                     .or_else(|| p.get("text"))
                     .and_then(Value::as_str)
                     .context("missing text/value")?;
-                if let Some(id) = p.get("id").and_then(Value::as_u64) {
-                    let (x, y) = self.node_center(id as u32)?;
-                    let _ = self.tap_xy(x, y);
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-                let escaped = escape_android_input_text(text)?;
-                self.adb_text(&["shell", "input", "text", &escaped])?;
-                Ok(json!({ "ok": "typed" }))
+                self.write_text(p.get("id").and_then(Value::as_u64).map(|id| id as u32), text, method == "set_value")
             }
             "key" => {
                 let keys = p.get("keys").and_then(Value::as_str).context("missing keys")?.to_lowercase();
@@ -309,7 +438,7 @@ impl Platform for Android {
                     Ok(json!({ "path": path, "bytes": png.len() }))
                 } else {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-                    let (_, rect) = self.current_activity();
+                    let (_, _, rect) = self.current_activity();
                     Ok(json!({ "png_base64": b64, "width": rect[2], "height": rect[3], "bytes": png.len() }))
                 }
             }
@@ -457,6 +586,63 @@ pub fn escape_android_input_text(text: &str) -> Result<String> {
     Ok(format!("'{quoted}'"))
 }
 
+const PASSWORD: &str = "password";
+
+fn is_field(n: &Node) -> bool {
+    n.actions.iter().any(|a| a == "set_value")
+}
+
+/// The element of an earlier reading in a new one: what it is and is called, or else where it is
+fn same_element<'a>(nodes: &'a [Node], was: &Node) -> Option<&'a Node> {
+    let alike = |n: &&Node| n.role == was.role && n.automation_id == was.automation_id;
+    // A field with text has its label as the value, an empty one as the name
+    let name = |n: &Node| n.value.clone().filter(|_| is_field(n)).unwrap_or_else(|| n.name.clone());
+    nodes.iter().filter(alike).find(|n| n.rect == was.rect).or_else(|| {
+        let mut same = nodes.iter().filter(alike).filter(|n| name(n) == name(was));
+        // Two of a kind cannot be told apart
+        same.next().filter(|_| same.next().is_none())
+    })
+}
+
+/// The field that should have got the text: the one that was tapped, or else the focused one,
+/// because a tap on a search box may open another
+fn written_field<'a>(nodes: &'a [Node], was: Option<&Node>) -> Option<&'a Node> {
+    was.filter(|w| is_field(w))
+        .and_then(|w| same_element(nodes, w))
+        .or_else(|| focused_field(nodes))
+}
+
+fn focused_field<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Option<&'a Node> {
+    nodes.into_iter().find(|n| is_field(n) && n.states.iter().any(|s| s == "focused"))
+}
+
+/// Whether `field` holds what was written to it. An empty field reads as its hint.
+fn written(text: &str, was: Option<&Node>, field: &Node, replace: bool) -> Written {
+    let before = was.map(|w| w.name.as_str());
+    if field.states.iter().any(|s| s == PASSWORD) {
+        // One dot per character; anything else is the hint of an empty field
+        let dots = |s: &str| if s.chars().any(char::is_alphanumeric) { 0 } else { s.chars().count() };
+        let old = if replace { 0 } else { before.map_or(0, dots) };
+        return match dots(&field.name) {
+            n if n == old + text.chars().count() => Written::Yes,
+            0 => Written::Unchanged,
+            _ => Written::Unreadable,
+        };
+    }
+    if text.is_empty() {
+        return if field.name.is_empty() || before != Some(&field.name) { Written::Yes } else { Written::Unreadable };
+    }
+    if !replace {
+        // Like the desktops: the field may format what it gets, so any change counts
+        return match before {
+            None => Written::Unreadable,
+            Some(b) if b != field.name => Written::Yes,
+            Some(_) => Written::Unchanged,
+        };
+    }
+    Written::judge(text, before, Some(&field.name))
+}
+
 fn unescape_xml(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -523,7 +709,9 @@ pub fn parse_uiautomator_xml_from(xml: &str, include_all: bool, start_id: u32) -
         let clickable = attr(tag, "clickable") == "true";
         let enabled = attr(tag, "enabled") != "false";
         let focused = attr(tag, "focused") == "true";
+        let checkable = attr(tag, "checkable") == "true";
         let checked = attr(tag, "checked") == "true";
+        let password = attr(tag, "password") == "true";
         let scrollable = attr(tag, "scrollable") == "true";
         let rect = parse_bounds(&attr(tag, "bounds")).unwrap_or([0, 0, 0, 0]);
 
@@ -537,12 +725,18 @@ pub fn parse_uiautomator_xml_from(xml: &str, include_all: bool, start_id: u32) -
             if focused {
                 states.push("focused".into());
             }
-            if checked {
-                states.push("checked".into());
+            if checkable || checked {
+                states.push(if checked { "on" } else { "off" }.into());
+            }
+            if password {
+                states.push(PASSWORD.into());
             }
             let mut actions = Vec::new();
             if clickable {
                 actions.push("invoke".into());
+            }
+            if checkable {
+                actions.push("toggle".into());
             }
             if scrollable {
                 actions.push("scroll".into());
@@ -688,5 +882,137 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "Tom & Jerry <3>");
         assert_eq!(nodes[0].value.as_deref(), Some("\"Show\""));
+    }
+
+    /// A device that shows `screen` files: `tapped` after a tap, `typed` after typing
+    #[cfg(unix)]
+    struct Device(PathBuf, Android);
+
+    #[cfg(unix)]
+    impl Device {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("playdesk-fake-adb-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let adb = dir.join("adb");
+            std::fs::write(
+                &adb,
+                r#"#!/bin/sh
+d=$(dirname "$0"); echo "$*" >> "$d/log"
+case "$*" in
+  *uiautomator*) cat "$d/screen" ;;
+  *"input tap"*) [ ! -f "$d/tapped" ] || cp "$d/tapped" "$d/screen" ;;
+  *"input text"*) [ ! -f "$d/typed" ] || cp "$d/typed" "$d/screen" ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Another test that starts a program at this moment keeps the new file open for a while
+            for _ in 0..200 {
+                if Command::new(&adb).output().is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let mut drv = Android::new(Some(format!("fake-{}", std::process::id())));
+            drv.adb_bin = adb.to_str().unwrap().into();
+            Device(dir, drv)
+        }
+
+        /// Show `now`, read it, and return the id of its only element
+        fn show(&mut self, now: &str, tapped: Option<&str>, typed: Option<&str>) -> u64 {
+            let _ = std::fs::remove_file(self.0.join("log"));
+            for (file, node) in [("screen", Some(now)), ("tapped", tapped), ("typed", typed)] {
+                let path = self.0.join(file);
+                match node {
+                    Some(n) => std::fs::write(path, format!("UI hierchary dumped to: x\n<?xml version='1.0'?><hierarchy><node {n} bounds=\"[0,0][100,50]\" /></hierarchy>")).unwrap(),
+                    None => drop(std::fs::remove_file(path)),
+                }
+            }
+            self.1.handle("tree", &json!({})).unwrap()["nodes"][0]["id"].as_u64().unwrap()
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.0.join("log")).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Device {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(&self.1.cache_path);
+        }
+    }
+
+    // One test, because a script that was just written cannot run while another thread forks
+    #[cfg(unix)]
+    #[test]
+    fn an_action_succeeds_only_if_the_screen_shows_it() {
+        let mut d = Device::new();
+        let field = |text: &str, more: &str| format!(r#"class="android.widget.EditText" text="{text}" content-desc="Name" focused="true" {more}"#);
+        let switch = |on: bool| format!(r#"class="android.widget.Switch" content-desc="Wi-Fi" checkable="true" checked="{on}""#);
+
+        let id = d.show(&field("old", ""), None, Some(&field("new", "")));
+        let res = d.1.handle("set_value", &json!({ "id": id, "value": "new" })).unwrap();
+        assert_eq!(res, json!({ "ok": format!("value of #{id} set") }));
+        assert!(d.log().contains("keyevent 67 67 67\n"), "the old text goes first: {}", d.log());
+
+        // The application ignored the keys, or kept some of the old text
+        for (typed, why) in [(None, "did not take the text"), (Some(field("oldnew", "")), "now reads \"oldnew\" instead")] {
+            let id = d.show(&field("old", ""), None, typed.as_deref());
+            let err = d.1.handle("set_value", &json!({ "id": id, "value": "new" })).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        assert_eq!(d.log().matches("input text").count(), 2, "cleared and written once more: {}", d.log());
+        // Text that was already there before `type` is no proof
+        let id = d.show(&field("new", ""), None, None);
+        assert!(d.1.handle("type", &json!({ "id": id, "text": "new" })).unwrap_err().to_string().contains("still reads"));
+        d.show(&field("old", ""), None, None);
+        assert!(d.1.handle("type", &json!({ "text": "new" })).is_err());
+        d.show(&field("old", ""), None, Some(&field("oldnew", "")));
+        assert_eq!(d.1.handle("type", &json!({ "text": "new" })).unwrap()["ok"], "typed into the focused field");
+
+        // A password shows dots, and its hint while it is empty
+        let secret = r#"password="true""#;
+        let id = d.show(&field("Password", secret), None, Some(&field("••••••••", secret)));
+        assert!(d.1.handle("set_value", &json!({ "id": id, "value": "12345678" })).is_ok());
+        let id = d.show(&field("Password", secret), None, None);
+        assert!(d.1.handle("set_value", &json!({ "id": id, "value": "12345678" })).is_err());
+
+        // Nothing to read back is not a success either
+        let label = r#"class="android.view.View" text="Canvas""#;
+        let id = d.show(label, None, None);
+        assert_eq!(d.1.handle("set_value", &json!({ "id": id, "value": "x" })).unwrap()["verified"], false);
+        assert!(d.1.handle("set_value", &json!({ "id": id, "value": "中" })).unwrap_err().to_string().contains("nothing was changed"));
+        assert!(d.1.handle("type", &json!({ "text": "é" })).is_err());
+
+        // The tapped element is no field: the text goes where the focus is, and the reply says so
+        let id = d.show(label, Some(&field("old", "")), Some(&field("new", "")));
+        let res = d.1.handle("set_value", &json!({ "id": id, "value": "new" })).unwrap();
+        assert!(res["ok"].as_str().unwrap().contains(&format!("#{id} is not a field")), "{res}");
+        assert!(d.log().contains("keyevent 67 67 67\n"), "only as much as that field held: {}", d.log());
+
+        let id = d.show(&switch(false), Some(&switch(true)), None);
+        assert_eq!(d.1.handle("toggle", &json!({ "id": id })).unwrap()["ok"], format!("toggled #{id} on"));
+        let id = d.show(&switch(false), None, None);
+        assert!(d.1.handle("toggle", &json!({ "id": id })).unwrap_err().to_string().contains("still off"));
+
+        // `wait` tells each reading how long it may take, and does not outlast its limit by much
+        d.show(label, None, None);
+        assert_eq!(d.1.handle("wait", &json!({ "text": "canvas", "timeout_ms": 7500 })).unwrap()["node"]["name"], "Canvas");
+        assert!(d.log().contains("timeout 7\""), "{}", d.log());
+        let start = Instant::now();
+        assert!(d.1.handle("wait", &json!({ "text": "absent", "timeout_ms": 500 })).unwrap_err().to_string().contains("timed out"));
+        assert!((500..3000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+
+        // The text went out, but the screen then gives no answer: not a failure, and not a success
+        let id = d.show(&field("old", ""), None, None);
+        std::fs::write(d.0.join("typed"), "ERROR: could not get idle state.").unwrap();
+        assert_eq!(d.1.handle("set_value", &json!({ "id": id, "value": "new" })).unwrap()["verified"], false);
+
+        std::fs::write(d.0.join("screen"), "ERROR: could not get idle state.").unwrap();
+        assert!(d.1.handle("tree", &json!({})).unwrap_err().to_string().contains("never stops changing"));
     }
 }
