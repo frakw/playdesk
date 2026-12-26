@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8 - 2026-12-27
+
+**On Android, `type` and `--then-tree` no longer report what they did not check.** Found by a retest on a GPUI app.
+
+- `type` fails when the field ends up without the given text, as with a keyboard that turns the keys into other characters. It also fails when no field has the focus and nothing on the screen changed; it used to answer `"verified": false`.
+- `--then-tree` looks a second time before it says `"changed": false`, so an app that reacts slowly is not taken for one that ignored the tap. An action that changes nothing now takes about 6 seconds, not 4.
+- A field that formats what it gets, such as a phone number, no longer makes `set` fail.
+- `tree` says so when the screen has nothing with a name on it yet, as right after an app starts. It used to print nothing.
+- `wait` does not start a reading it has no time left for.
+
 ## 0.1.7 - 2026-12-26
 
 **On Android, an action no longer reports success without proof.** Found by using it on a GPUI app.

@@ -230,22 +230,29 @@ impl Android {
             }
             None => None,
         };
-        let was = match cached {
+        // The screen before, when no field is known to get the text
+        let mut seen = None;
+        let mut was = match cached {
             // Replaced text is judged by what the field reads afterwards alone
             Some(node) if replace && is_field(&node) => Some(node),
             // Added text is judged against what the field reads now, which an earlier tree does
             // not tell; and an element that is no field may have put the focus in one
             cached => {
-                let nodes = self.look().unwrap_or_default();
-                let tapped = cached.as_ref().filter(|n| is_field(n)).and_then(|n| same_element(&nodes, n));
-                let field = tapped.or_else(|| focused_field(&nodes)).cloned();
+                let shown = self.look();
+                let nodes = shown.as_deref().unwrap_or_default();
+                let tapped = cached.as_ref().filter(|n| is_field(n)).and_then(|n| same_element(nodes, n));
+                let field = tapped.or_else(|| focused_field(nodes)).cloned();
                 if let (Some(id), true) = (id, field.is_some() && cached.as_ref().is_some_and(|n| !is_field(n))) {
                     to = format!("the focused field (#{id} is not a field)");
+                }
+                if field.is_none() {
+                    seen = shown;
                 }
                 field
             }
         };
         let mut field = None;
+        let mut shown = None;
         let mut held = was.as_ref().map_or(0, |n| n.name.chars().count());
         for attempt in 0..2 {
             if replace || id.is_some() {
@@ -262,7 +269,8 @@ impl Android {
                 self.adb_text(&["shell", "input", "text", &escaped])?;
             }
             for _ in 0..2 {
-                field = self.look().and_then(|nodes| written_field(&nodes, was.as_ref()).cloned());
+                shown = self.look();
+                field = shown.as_ref().and_then(|nodes| written_field(nodes, was.as_ref()).cloned());
                 if field.as_ref().is_none_or(|f| written(text, was.as_ref(), f, replace) == Written::Yes) {
                     break;
                 }
@@ -273,13 +281,36 @@ impl Android {
                 _ => break,
             }
         }
+        // No field says it has the focus: the one whose text is different now got it
+        if let (None, Some(before)) = (&field, &seen) {
+            for again in [false, true] {
+                if again {
+                    shown = self.look();
+                }
+                let Some(now) = &shown else { break };
+                let got = now.iter().filter(|n| is_field(n)).find_map(|n| same_element(before, n).filter(|b| b.name != n.name).map(|b| (b.clone(), n.clone())));
+                if let Some((b, n)) = got {
+                    (was, field) = (Some(b), Some(n));
+                    to = "a field".into();
+                    break;
+                }
+                let face = |n: &Node| (n.role.clone(), n.name.clone(), n.value.clone(), n.rect, n.states.clone());
+                if !now.iter().any(is_field) || !now.iter().map(face).eq(before.iter().map(face)) {
+                    break;
+                }
+                if again {
+                    bail!("the text was sent, but nothing on the screen changed: no field has the focus, or the app only accepts text from an on-screen keyboard. Tap a field first");
+                }
+            }
+        }
         let unchecked = || Ok(json!({ "ok": format!("text sent to {to}, which cannot be read back to check"), "verified": false }));
         let Some(field) = field else { return unchecked() };
         match written(text, was.as_ref(), &field, replace) {
             Written::Yes if replace => Ok(json!({ "ok": format!("value of {to} set") })),
             Written::Yes => Ok(json!({ "ok": format!("typed into {to}") })),
             Written::Unreadable => unchecked(),
-            Written::Other(now) => bail!("{to} now reads {:?} instead of the given text", clip(&now)),
+            Written::Other(now) if replace => bail!("{to} now reads {:?} instead of the given text", clip(&now)),
+            Written::Other(now) => bail!("{to} now reads {:?}, which does not hold the given text; the on-screen keyboard may turn the keys into something else", clip(&now)),
             Written::Unchanged => bail!("{to} did not take the text; it still reads {:?}. The app may only accept text from an on-screen keyboard, or the tap missed the field", clip(&field.name)),
         }
     }
@@ -361,6 +392,9 @@ impl Platform for Android {
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let no_cache = p.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
                 let (nodes, truncated) = self.dump_tree(max, all, no_cache)?;
+                if nodes.is_empty() {
+                    bail!("the screen has nothing with a name on it yet; the app may still be starting. Read it again, or use `all` (`--all`) to see every element");
+                }
                 // `uiautomator` reads only once the screen has been still for a moment
                 Ok(json!({ "nodes": nodes, "truncated": truncated, "settled": true }))
             }
@@ -380,7 +414,8 @@ impl Platform for Android {
                         self.commit_staged(found.id)?;
                         return Ok(json!({ "node": found, "elapsed_ms": start.elapsed().as_millis() as u64 }));
                     }
-                    if start.elapsed() >= timeout {
+                    // A reading takes about 2 seconds: one that starts this late only overruns
+                    if start.elapsed() + Duration::from_secs(1) >= timeout {
                         if let Err(e) = read {
                             bail!("timed out waiting for `{text}` on Android: {e:#}");
                         }
@@ -632,15 +667,21 @@ fn written(text: &str, was: Option<&Node>, field: &Node, replace: bool) -> Writt
     if text.is_empty() {
         return if field.name.is_empty() || before != Some(&field.name) { Written::Yes } else { Written::Unreadable };
     }
+    // A field may format what it gets (a phone number), so only letters and digits are compared
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     if !replace {
-        // Like the desktops: the field may format what it gets, so any change counts
+        // The text is somewhere in the field; a change alone may be a keyboard writing something else
         return match before {
             None => Written::Unreadable,
-            Some(b) if b != field.name => Written::Yes,
-            Some(_) => Written::Unchanged,
+            Some(b) if b == field.name => Written::Unchanged,
+            Some(_) if field.name.contains(text) || (!plain(text).is_empty() && plain(&field.name).contains(&plain(text))) => Written::Yes,
+            Some(_) => Written::Other(field.name.clone()),
         };
     }
-    Written::judge(text, before, Some(&field.name))
+    match Written::judge(text, before, Some(&field.name)) {
+        Written::Other(now) if !plain(text).is_empty() && plain(&now) == plain(text) => Written::Yes,
+        judged => judged,
+    }
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -973,6 +1014,20 @@ esac
         assert!(d.1.handle("type", &json!({ "text": "new" })).is_err());
         d.show(&field("old", ""), None, Some(&field("oldnew", "")));
         assert_eq!(d.1.handle("type", &json!({ "text": "new" })).unwrap()["ok"], "typed into the focused field");
+        // The keyboard wrote something else
+        d.show(&field("old", ""), None, Some(&field("oldㄇㄖ", "")));
+        assert!(d.1.handle("type", &json!({ "text": "new" })).unwrap_err().to_string().contains("does not hold the given text"));
+        // A field that formats what it gets
+        let id = d.show(&field("", ""), None, Some(&field("555-1234", "")));
+        assert!(d.1.handle("set_value", &json!({ "id": id, "value": "5551234" })).is_ok());
+        d.show(&field("", ""), None, Some(&field("555-1234", "")));
+        assert!(d.1.handle("type", &json!({ "text": "5551234" })).is_ok());
+        // No field says it has the focus: the one that changed got the text, and none is a failure
+        let idle = |text: &str| format!(r#"class="android.widget.EditText" text="{text}" content-desc="Name""#);
+        d.show(&idle("old"), None, Some(&idle("oldnew")));
+        assert_eq!(d.1.handle("type", &json!({ "text": "new" })).unwrap()["ok"], "typed into a field");
+        d.show(&idle("old"), None, None);
+        assert!(d.1.handle("type", &json!({ "text": "new" })).unwrap_err().to_string().contains("nothing on the screen changed"));
 
         // A password shows dots, and its hint while it is empty
         let secret = r#"password="true""#;
@@ -1005,7 +1060,9 @@ esac
         assert!(d.log().contains("timeout 7\""), "{}", d.log());
         let start = Instant::now();
         assert!(d.1.handle("wait", &json!({ "text": "absent", "timeout_ms": 500 })).unwrap_err().to_string().contains("timed out"));
-        assert!((500..3000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+        assert!(start.elapsed().as_millis() < 3000, "{:?}", start.elapsed());
+        std::fs::write(d.0.join("screen"), "<hierarchy><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][100,50]\" /></hierarchy>").unwrap();
+        assert!(d.1.handle("tree", &json!({})).unwrap_err().to_string().contains("may still be starting"));
 
         // The text went out, but the screen then gives no answer: not a failure, and not a success
         let id = d.show(&field("old", ""), None, None);

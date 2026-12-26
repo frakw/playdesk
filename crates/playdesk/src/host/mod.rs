@@ -423,7 +423,9 @@ fn act_then_tree(call: &mut dyn FnMut(&str, Value) -> Result<Value>, method: &st
         let changed = seen != before;
         // Android reads only a screen that has come to rest, and takes seconds to do it
         let settled = last.as_ref() == Some(&seen) || now.as_ref().is_ok_and(|t| t["settled"] == true);
-        if (settled && (changed || start.elapsed() >= NO_CHANGE)) || start.elapsed() >= LIMIT {
+        // No change is said only after a second look: an application may take a moment to react
+        let twice = last.is_some();
+        if (settled && (changed || (twice && start.elapsed() >= NO_CHANGE))) || (twice && start.elapsed() >= LIMIT) {
             break (now, changed);
         }
         last = Some(seen);
@@ -853,6 +855,21 @@ mod tests {
         assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(true), &json!("count 1")));
         let res = invoke_then_tree(false);
         assert_eq!((&res["changed"], &res["nodes"][1]["name"]), (&json!(false), &json!("count 0")));
+    }
+
+    #[test]
+    fn an_application_that_reacts_late_is_still_seen_to_change() {
+        // Android: every reading is of a screen at rest, and the first one comes too early
+        let mut reads = 0;
+        let mut call = |method: &str, _: Value| {
+            if method == "tree" {
+                reads += 1;
+                return Ok(json!({ "nodes": [{ "id": 1, "name": if reads < 3 { "a" } else { "b" } }], "settled": true }));
+            }
+            Ok(json!({ "ok": "tapped" }))
+        };
+        let res = act_then_tree(&mut call, "click", &json!({ "id": 1 }), &json!({})).unwrap();
+        assert_eq!((&res["changed"], &res["nodes"][0]["name"]), (&json!(true), &json!("b")));
     }
 
     #[test]
